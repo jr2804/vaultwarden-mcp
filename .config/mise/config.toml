@@ -2,18 +2,18 @@
 # Task definitions are in conf.d/*.toml files (automatically loaded by mise)
 [tools]
 # basic frameworks that should always be available
-node = "latest"
+#node = "latest"
 bun = "latest"
 
 # Rust toolchain for native server binary
-rust = "1.97"
+rust = "latest"
 
 # Linter/formatter/type checker tools
 "ruff" = "latest"
 "ty" = "latest"
 "rumdl" = "latest"
-"pipx:undersort" = "latest"
-"pipx:codespell" = "latest"
+"pypi:pyreorder" = "latest"
+"pypi:codespell" = "latest"
 
 # CLI tools rg and tree-cli -> use `rg --files | tree-cli --fromfile` to get a nice tree view of the project files
 ripgrep = "latest"
@@ -21,6 +21,7 @@ ripgrep = "latest"
 
 # github CLI to get latest release of vaultwarden for integration tests
 "github:cli/cli" = "latest"
+zig = "latest"
 
 
 [settings.npm]
