@@ -3,6 +3,7 @@
 //! Provides the vaultwarden API client wrapper and crypto types needed
 //! by the MCP server, all using the vaultwarden-cli library.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ pub mod session_cache;
 /// A connected vaultwarden session with decrypted cipher access.
 pub struct VaultwardenSession {
     api: Arc<ApiClient>,
+    http: reqwest::Client,
     auth: tokio::sync::RwLock<Option<AuthState>>,
     client_id: String,
     client_secret: String,
@@ -61,6 +63,11 @@ pub struct CipherEntry {
     pub ssh_fingerprint: Option<String>,
     pub folder: Option<String>,
     pub folder_id: Option<String>,
+    /// Set when the cipher could not be decrypted (for example a per-cipher
+    /// key failed to unwrap). `get_cipher` turns this into an explicit error;
+    /// `search` still indexes the entry by id so it is not silently invisible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decryption_error: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -112,6 +119,7 @@ impl VaultwardenSession {
         let api = Arc::new(
             ApiClient::new_with_flags(server, allow_http).context("failed to create API client")?,
         );
+        let http = crate::api_write::build_write_client(server.starts_with("http://"))?;
         let server_url = server.to_string();
         let cache = SessionCache::new(cache_options, server, client_id, label, password);
         let now = unix_timestamp()?;
@@ -124,11 +132,19 @@ impl VaultwardenSession {
         };
         let mut refreshed = false;
 
-        let (auth, sync, crypto_keys, encrypted_key, from_cache) = loop {
+        let (auth, sync, cipher_keys, crypto_keys, encrypted_key, from_cache) = loop {
             let Some(mut current) = cached.take() else {
-                let (auth, sync, crypto_keys, encrypted_key) =
-                    Self::authenticate_and_sync(&api, client_id, client_secret, password).await?;
-                break (auth, sync, crypto_keys, encrypted_key, false);
+                let (auth, sync, cipher_keys, crypto_keys, encrypted_key) =
+                    Self::authenticate_and_sync(
+                        &api,
+                        &http,
+                        server,
+                        client_id,
+                        client_secret,
+                        password,
+                    )
+                    .await?;
+                break (auth, sync, cipher_keys, crypto_keys, encrypted_key, false);
             };
 
             if current.auth.needs_refresh(now) {
@@ -158,44 +174,66 @@ impl VaultwardenSession {
                 }
             }
 
-            match api.sync(&current.auth.access_token).await {
-                Ok(sync)
-                    if sync.profile.email == current.email
-                        && sync.profile.key.as_deref().is_some_and(|key| {
-                            encrypted_key_hash(key) == current.encrypted_key_hash
-                        }) =>
-                {
-                    let encrypted_key = sync
-                        .profile
-                        .key
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("no encrypted key in profile"))?;
-                    break (current.auth, sync, current.crypto_keys, encrypted_key, true);
-                }
-                Ok(_) => {
-                    cache
-                        .invalidate()
-                        .context("failed to invalidate session cache")?;
-                    cached = None;
-                }
-                Err(error) if is_auth_error(&error) => {
-                    cache
-                        .invalidate()
-                        .context("failed to invalidate session cache")?;
-                    cached = None;
-                }
-                Err(error) => {
-                    return Err(error).context("failed to sync vault — cached session");
-                }
+            let (sync, cipher_keys) =
+                match Self::fetch_sync(&http, &server_url, &current.auth.access_token).await {
+                    Ok(result) => result,
+                    Err(error) if is_auth_error(&error) => {
+                        cache
+                            .invalidate()
+                            .context("failed to invalidate session cache")?;
+                        cached = None;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(error).context("failed to sync vault — cached session");
+                    }
+                };
+            if sync.profile.email == current.email
+                && sync
+                    .profile
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| encrypted_key_hash(key) == current.encrypted_key_hash)
+            {
+                let encrypted_key = sync
+                    .profile
+                    .key
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("no encrypted key in profile"))?;
+                break (
+                    current.auth,
+                    sync,
+                    cipher_keys,
+                    current.crypto_keys,
+                    encrypted_key,
+                    true,
+                );
             }
+            cache
+                .invalidate()
+                .context("failed to invalidate session cache")?;
+            cached = None;
         };
 
         let email = sync.profile.email.clone();
         let encrypted_key_hash = encrypted_key_hash(&encrypted_key);
         let folder_entries = Self::decrypt_folders(&sync.folders, &crypto_keys);
-        let entries =
-            Self::decrypt_ciphers_with_folders(&sync.ciphers, &crypto_keys, &folder_entries);
+        let entries = Self::decrypt_ciphers_with_folders(
+            &sync.ciphers,
+            &crypto_keys,
+            &folder_entries,
+            &cipher_keys,
+        );
         let folder_count = folder_entries.len();
+        let decrypt_errors = entries
+            .iter()
+            .filter(|entry| entry.decryption_error.is_some())
+            .count();
+        if decrypt_errors > 0 {
+            tracing::warn!(
+                "{decrypt_errors} cipher(s) could not be decrypted for account '{label}'"
+            );
+        }
         if from_cache {
             tracing::info!(
                 "vault restored from session cache: {}@{} ({} ciphers, {} folders decrypted)",
@@ -222,6 +260,7 @@ impl VaultwardenSession {
 
         Ok(Self {
             api,
+            http,
             auth: tokio::sync::RwLock::new(Some(auth)),
             client_id: client_id.to_string(),
             client_secret: client_secret.to_string(),
@@ -237,10 +276,18 @@ impl VaultwardenSession {
 
     async fn authenticate_and_sync(
         api: &ApiClient,
+        http: &reqwest::Client,
+        server: &str,
         client_id: &str,
         client_secret: &str,
         password: &str,
-    ) -> Result<(AuthState, SyncResponse, CryptoKeys, String)> {
+    ) -> Result<(
+        AuthState,
+        SyncResponse,
+        HashMap<String, String>,
+        CryptoKeys,
+        String,
+    )> {
         let token: TokenResponse = api
             .login(client_id, client_secret)
             .await
@@ -248,8 +295,7 @@ impl VaultwardenSession {
         let auth = AuthState::from_token(&token, None)?;
         let kdf_iterations = token.kdf_iterations.unwrap_or(600_000);
 
-        let sync: SyncResponse = api
-            .sync(&auth.access_token)
+        let (sync, cipher_keys) = Self::fetch_sync(http, server, &auth.access_token)
             .await
             .context("failed to sync vault — credential verification step")?;
         let email = sync.profile.email.clone();
@@ -267,7 +313,21 @@ impl VaultwardenSession {
         let crypto_keys = master_key.decrypt_symmetric_key(&encrypted_key).context(
             "failed to decrypt symmetric key — vault password is wrong (HMAC verification)",
         )?;
-        Ok((auth, sync, crypto_keys, encrypted_key))
+        Ok((auth, sync, cipher_keys, crypto_keys, encrypted_key))
+    }
+
+    /// Fetch the raw sync payload, extract per-cipher `key` values, then
+    /// deserialize the typed `SyncResponse`.
+    ///
+    /// The upstream `Cipher` model has no `key` member, so reading the raw
+    /// response is the only way to keep per-cipher (item) keys.
+    async fn fetch_sync(
+        http: &reqwest::Client,
+        server: &str,
+        access_token: &str,
+    ) -> Result<(SyncResponse, HashMap<String, String>)> {
+        let raw = crate::api_write::get_sync_raw(http, server, access_token).await?;
+        parse_sync_response(raw)
     }
 
     /// Decrypt all folders from a sync response.
@@ -355,15 +415,29 @@ impl VaultwardenSession {
     /// Public so integration tests can exercise the decrypt path against
     /// fixture `Cipher` values without a live server.
     pub fn decrypt_ciphers(ciphers: &[Cipher], keys: &CryptoKeys) -> Vec<CipherEntry> {
-        Self::decrypt_ciphers_with_folders(ciphers, keys, &[])
+        Self::decrypt_ciphers_with_folders(ciphers, keys, &[], &HashMap::new())
+    }
+
+    /// Decrypt ciphers with their per-cipher keys.
+    ///
+    /// `cipher_keys` maps cipher id → encrypted `cipher.key`. A cipher with a
+    /// key is decrypted with the unwrapped item key; one without uses the
+    /// account key. Public for integration tests.
+    pub fn decrypt_ciphers_with_keys(
+        ciphers: &[Cipher],
+        keys: &CryptoKeys,
+        cipher_keys: &HashMap<String, String>,
+    ) -> Vec<CipherEntry> {
+        Self::decrypt_ciphers_with_folders(ciphers, keys, &[], cipher_keys)
     }
 
     fn decrypt_ciphers_with_folders(
         ciphers: &[Cipher],
         keys: &CryptoKeys,
         folders: &[FolderEntry],
+        cipher_keys: &HashMap<String, String>,
     ) -> Vec<CipherEntry> {
-        let folder_map: std::collections::HashMap<&str, &str> = folders
+        let folder_map: HashMap<&str, &str> = folders
             .iter()
             .map(|f| (f.id.as_str(), f.name.as_str()))
             .collect();
@@ -371,9 +445,9 @@ impl VaultwardenSession {
             .iter()
             .filter(|c| c.deleted_date.is_none())
             .filter_map(|c| {
-                c.cipher_data
-                    .as_ref()
-                    .map(|d| Self::cipher_to_entry_with_folders(c, d, keys, &folder_map))
+                c.cipher_data.as_ref().map(|d| {
+                    Self::cipher_to_entry_with_folders(c, d, keys, &folder_map, cipher_keys)
+                })
             })
             .collect()
     }
@@ -383,50 +457,97 @@ impl VaultwardenSession {
     /// Public for the same reason as [`decrypt_ciphers`](Self::decrypt_ciphers).
     /// Folder info is resolved from the folder map (limited to the folder_map lifetime).
     pub fn cipher_to_entry(cipher: &Cipher, data: &CipherData, keys: &CryptoKeys) -> CipherEntry {
-        Self::cipher_to_entry_with_folders(cipher, data, keys, &std::collections::HashMap::new())
+        Self::cipher_to_entry_with_folders(cipher, data, keys, &HashMap::new(), &HashMap::new())
     }
 
-    fn cipher_to_entry_with_folders<'a>(
-        cipher: &'a Cipher,
-        data: &'a CipherData,
-        keys: &'a CryptoKeys,
-        folder_map: &std::collections::HashMap<&'a str, &'a str>,
+    /// Decrypt a single cipher that may carry a per-cipher key.
+    ///
+    /// Public for integration tests and the write-path cache splice.
+    pub fn cipher_to_entry_with_keys(
+        cipher: &Cipher,
+        data: &CipherData,
+        keys: &CryptoKeys,
+        cipher_key: Option<&str>,
     ) -> CipherEntry {
-        // The top-level cipher name is encrypted — decrypt it. Fall back to the
-        // cipher id if absent or undecryptable (never expose raw ciphertext).
-        let cipher_name = cipher
-            .name
-            .as_deref()
-            .and_then(|n| decrypt_str(keys, n))
-            .unwrap_or_else(|| cipher.id.to_string());
+        let cipher_keys = cipher_key
+            .map(|key| HashMap::from([(cipher.id.to_string(), key.to_string())]))
+            .unwrap_or_default();
+        Self::cipher_to_entry_with_folders(cipher, data, keys, &HashMap::new(), &cipher_keys)
+    }
 
-        // Determine cipher type string
-        let cipher_type_str = match data {
-            CipherData::Login(_) => "login",
-            CipherData::SecureNote(_) => "note",
-            CipherData::Card(_) => "card",
-            CipherData::Identity(_) => "identity",
-            CipherData::SshKey(_) => "ssh",
+    fn cipher_to_entry_with_folders(
+        cipher: &Cipher,
+        data: &CipherData,
+        user_keys: &CryptoKeys,
+        folder_map: &HashMap<&str, &str>,
+        cipher_keys: &HashMap<String, String>,
+    ) -> CipherEntry {
+        let cipher_type_str = cipher_type_name(data);
+        let folder_id = cipher.folder_id.as_ref().map(|fid| fid.to_string());
+        let folder = folder_id
+            .as_deref()
+            .and_then(|fid| folder_map.get(fid).copied())
+            .map(String::from);
+
+        // A cipher-specific key is wrapped with the account key. Unwrap it
+        // once and use it for every field on this cipher.
+        let item_keys = match cipher_keys.get(&cipher.id.to_string()) {
+            Some(encrypted) => match unwrap_cipher_key(user_keys, encrypted) {
+                Ok(keys) => Some(keys),
+                Err(error) => {
+                    return decryption_error_entry(
+                        cipher,
+                        cipher_type_str,
+                        folder_id,
+                        folder,
+                        format!("failed to unwrap cipher key: {error:#}"),
+                    );
+                }
+            },
+            None => None,
+        };
+        let keys = item_keys.as_ref().unwrap_or(user_keys);
+
+        // Record the first field decryption failure. The entry is still
+        // returned so `search` can index it by id; `get_cipher` reports the
+        // error explicitly instead of silently substituting the cipher id.
+        let mut first_error: Option<String> = None;
+        let mut decrypt_field = |encrypted: Option<&str>, field: &str| -> Option<String> {
+            let encrypted = encrypted.filter(|s| !s.is_empty())?;
+            match keys.decrypt_to_string(encrypted) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(format!("failed to decrypt {field}: {error}"));
+                    }
+                    None
+                }
+            }
         };
 
-        // Extract fields based on cipher data type
-        let (username, password, uri, notes, totp, ssh_pub, ssh_priv, ssh_fp) = match data {
+        let cipher_name = decrypt_field(cipher.name.as_deref(), "name").unwrap_or_default();
+        let notes = decrypt_field(cipher.notes.as_deref(), "notes");
+
+        let (username, password, uri, totp, ssh_pub, ssh_priv, ssh_fp) = match data {
             CipherData::Login(login) => {
-                let uri_opt = login
+                let uri = login
                     .uris
                     .as_ref()
                     .and_then(|u| u.first())
                     .and_then(|u| u.uri.as_deref())
-                    .and_then(|enc| decrypt_str(keys, enc))
+                    .and_then(|enc| decrypt_field(Some(enc), "uri"))
                     .or_else(|| {
-                        Self::decrypt_str_opt(cipher.data.as_ref(), keys, |d| d.uri.as_deref())
+                        cipher
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.uri.as_deref())
+                            .and_then(|enc| decrypt_field(Some(enc), "uri"))
                     });
                 (
-                    Self::decrypt_str_opt(Some(login), keys, |l| l.username.as_deref()),
-                    Self::decrypt_str_opt(Some(login), keys, |l| l.password.as_deref()),
-                    uri_opt,
-                    Self::decrypt_str_opt(Some(cipher), keys, |c| c.notes.as_deref()),
-                    login.totp.clone(),
+                    decrypt_field(login.username.as_deref(), "username"),
+                    decrypt_field(login.password.as_deref(), "password"),
+                    uri,
+                    decrypt_field(login.totp.as_deref(), "totp"),
                     None,
                     None,
                     None,
@@ -436,31 +557,20 @@ impl VaultwardenSession {
                 None,
                 None,
                 None,
-                Self::decrypt_str_opt(Some(cipher), keys, |c| c.notes.as_deref()),
                 None,
-                ssh.public_key.clone(),
-                ssh.private_key.clone(),
-                ssh.fingerprint.clone(),
+                decrypt_field(ssh.public_key.as_deref(), "ssh public key"),
+                decrypt_field(ssh.private_key.as_deref(), "ssh private key"),
+                decrypt_field(ssh.fingerprint.as_deref(), "ssh fingerprint"),
             ),
-            _ => (
-                None,
-                None,
-                None,
-                Self::decrypt_str_opt(Some(cipher), keys, |c| c.notes.as_deref()),
-                None,
-                None,
-                None,
-                None,
-            ),
+            _ => (None, None, None, None, None, None, None),
         };
 
-        // Fields
         let fields = cipher.get_fields().map(|fs| {
             fs.iter()
                 .filter_map(|f| {
                     Some(FieldEntry {
-                        name: f.name.clone()?,
-                        value: Self::decrypt_str_opt_inner(keys, f.value.as_deref()),
+                        name: decrypt_field(f.name.as_deref(), "field name")?,
+                        value: decrypt_field(f.value.as_deref(), "field value"),
                         field_type: match f.r#type {
                             FieldType::Text => "text",
                             FieldType::Hidden => "hidden",
@@ -472,13 +582,6 @@ impl VaultwardenSession {
                 })
                 .collect()
         });
-
-        // Resolve folder name from folder_id
-        let folder_id_str = cipher.folder_id.as_ref().map(|fid| fid.to_string());
-        let folder_name = folder_id_str
-            .as_deref()
-            .and_then(|fid| folder_map.get(fid).copied())
-            .map(String::from);
 
         CipherEntry {
             id: cipher.id.to_string(),
@@ -493,30 +596,91 @@ impl VaultwardenSession {
             ssh_public_key: ssh_pub,
             ssh_private_key: ssh_priv,
             ssh_fingerprint: ssh_fp,
-            folder: folder_name,
-            folder_id: folder_id_str,
+            folder,
+            folder_id,
+            decryption_error: first_error,
         }
     }
+}
 
-    /// Decrypt an optional string field that may be encrypted.
-    /// Takes the encrypted value directly (not a closure) to avoid lifetime issues.
-    fn decrypt_str_opt<T>(
-        obj: Option<&T>,
-        keys: &CryptoKeys,
-        getter: impl Fn(&T) -> Option<&str>,
-    ) -> Option<String> {
-        let obj = obj?;
-        let encrypted = getter(obj)?;
-        if encrypted.is_empty() {
-            return None;
-        }
-        decrypt_str(keys, encrypted)
+/// Build the placeholder entry returned when a cipher key cannot be unwrapped.
+fn decryption_error_entry(
+    cipher: &Cipher,
+    cipher_type: &str,
+    folder_id: Option<String>,
+    folder: Option<String>,
+    error: String,
+) -> CipherEntry {
+    CipherEntry {
+        id: cipher.id.to_string(),
+        cipher_type: cipher_type.to_string(),
+        name: String::new(),
+        username: None,
+        password: None,
+        uri: None,
+        notes: None,
+        totp: None,
+        fields: None,
+        ssh_public_key: None,
+        ssh_private_key: None,
+        ssh_fingerprint: None,
+        folder,
+        folder_id,
+        decryption_error: Some(error),
     }
+}
 
-    fn decrypt_str_opt_inner(keys: &CryptoKeys, encrypted: Option<&str>) -> Option<String> {
-        let s = encrypted.filter(|s| !s.is_empty())?;
-        decrypt_str(keys, s)
+fn cipher_type_name(data: &CipherData) -> &'static str {
+    match data {
+        CipherData::Login(_) => "login",
+        CipherData::SecureNote(_) => "note",
+        CipherData::Card(_) => "card",
+        CipherData::Identity(_) => "identity",
+        CipherData::SshKey(_) => "ssh",
     }
+}
+
+/// Decrypt a wrapped cipher key (`cipher.key`) with the account key and
+/// return the 64-byte item key as `CryptoKeys`.
+fn unwrap_cipher_key(keys: &CryptoKeys, encrypted: &str) -> Result<CryptoKeys> {
+    let bytes = keys
+        .decrypt(encrypted)
+        .context("failed to decrypt cipher key")?;
+    if bytes.len() != 64 {
+        anyhow::bail!(
+            "decrypted cipher key has {} bytes, expected 64",
+            bytes.len()
+        );
+    }
+    let mut enc_key = [0u8; 32];
+    let mut mac_key = [0u8; 32];
+    enc_key.copy_from_slice(&bytes[0..32]);
+    mac_key.copy_from_slice(&bytes[32..64]);
+    Ok(CryptoKeys::from_key_bytes(enc_key, mac_key))
+}
+
+/// Extract per-cipher `key` values from a raw `/api/sync` payload before the
+/// typed `SyncResponse` deserialization drops them.
+fn parse_sync_response(
+    value: serde_json::Value,
+) -> Result<(SyncResponse, HashMap<String, String>)> {
+    let cipher_keys = value
+        .get("ciphers")
+        .or_else(|| value.get("Ciphers"))
+        .and_then(|v| v.as_array())
+        .map(|ciphers| {
+            ciphers
+                .iter()
+                .filter_map(|cipher| {
+                    let id = cipher.get("id").or_else(|| cipher.get("Id"))?.as_str()?;
+                    let key = cipher.get("key").or_else(|| cipher.get("Key"))?.as_str()?;
+                    Some((id.to_string(), key.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let response = serde_json::from_value(value).context("failed to parse sync response")?;
+    Ok((response, cipher_keys))
 }
 
 /// Decrypt an encrypted string using CryptoKeys
@@ -614,14 +778,17 @@ impl VaultwardenSession {
         }
     }
 
-    /// Search ciphers by name, URI, or username (case-insensitive)
+    /// Search ciphers by name, URI, username, or cipher id
+    /// (case-insensitive). Undecryptable entries are matched by id so a
+    /// per-cipher key failure does not make the item invisible.
     pub async fn search(&self, query: &str) -> Result<Vec<CipherEntry>> {
         let lower = query.to_lowercase();
         let ciphers = self.ciphers.read().await;
         Ok(ciphers
             .iter()
             .filter(|c| {
-                c.name.to_lowercase().contains(&lower)
+                c.id.to_lowercase().contains(&lower)
+                    || c.name.to_lowercase().contains(&lower)
                     || c.uri
                         .as_deref()
                         .unwrap_or("")
@@ -640,20 +807,29 @@ impl VaultwardenSession {
     /// Get a specific cipher by ID
     pub async fn get_cipher(&self, id: &str) -> Result<CipherEntry> {
         let ciphers = self.ciphers.read().await;
-        ciphers
+        let entry = ciphers
             .iter()
             .find(|c| c.id == id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("cipher '{}' not found", id))
+            .ok_or_else(|| anyhow::anyhow!("cipher '{}' not found", id))?;
+        match &entry.decryption_error {
+            Some(error) => Err(anyhow::anyhow!(
+                "decryption failed for cipher '{id}': {error}"
+            )),
+            None => Ok(entry.clone()),
+        }
     }
 
     /// Synchronize the vault and return a summary with decrypted ciphers
     pub async fn sync(&self) -> Result<SyncSummary> {
-        let sync_resp: SyncResponse = self
-            .authenticated(|access_token| async move { self.api.sync(&access_token).await })
+        let http = self.http.clone();
+        let (sync_resp, cipher_keys) = self
+            .authenticated(|access_token| async move {
+                Self::fetch_sync(&http, &self.server_url, &access_token).await
+            })
             .await
             .context("failed to sync vault")?;
-        let entries = Self::decrypt_ciphers(&sync_resp.ciphers, &self.crypto_keys);
+        let entries =
+            Self::decrypt_ciphers_with_keys(&sync_resp.ciphers, &self.crypto_keys, &cipher_keys);
         let cipher_count = entries.len();
         *self.ciphers.write().await = entries;
         Ok(SyncSummary {
@@ -707,6 +883,35 @@ fn cipher_type_u8(cipher_type: &str) -> u8 {
         "ssh" => 5,
         _ => 1, // "login" (and any unknown/legacy value)
     }
+}
+
+fn encrypt_str_with(keys: &CryptoKeys, s: &str) -> Result<String> {
+    crate::crypto::encrypt_string(s, keys.enc_key_bytes(), keys.mac_key_bytes())
+}
+
+fn enc_opt_with(keys: &CryptoKeys, s: Option<&str>) -> Result<Option<String>> {
+    s.map(|v| encrypt_str_with(keys, v)).transpose()
+}
+
+/// Encrypt a field list into the Bitwarden `fields` array shape.
+fn encrypt_fields(fields: &[FieldInput], keys: &CryptoKeys) -> Result<Vec<serde_json::Value>> {
+    fields
+        .iter()
+        .map(|f| {
+            let ftype = match f.field_type.as_deref().unwrap_or("text") {
+                "hidden" => 1,
+                "boolean" => 2,
+                "linked" => 3,
+                _ => 0,
+            };
+            Ok(serde_json::json!({
+                "name": encrypt_str_with(keys, &f.name)?,
+                "value": enc_opt_with(keys, f.value.as_deref())?.unwrap_or_default(),
+                "type": ftype,
+                "linkedId": null,
+            }))
+        })
+        .collect()
 }
 
 /// Plaintext field input for create. Every field except `name` and `cipher_type`
@@ -772,52 +977,51 @@ pub struct CipherEdit {
 }
 
 impl VaultwardenSession {
-    /// Encrypt one string field. Always succeeds or returns an encryption error.
+    /// Encrypt one string field with the account key. Used for folder names
+    /// and other user-key-protected values.
     fn encrypt_str(&self, s: &str) -> Result<String> {
-        crate::crypto::encrypt_string(
-            s,
-            self.crypto_keys.enc_key_bytes(),
-            self.crypto_keys.mac_key_bytes(),
-        )
-    }
-
-    /// Encrypt one optional string field. `None` stays `None`.
-    fn enc_opt(&self, s: Option<&str>) -> Result<Option<String>> {
-        s.map(|v| self.encrypt_str(v)).transpose()
+        encrypt_str_with(&self.crypto_keys, s)
     }
 
     /// Build the encrypted JSON body for a create request.
-    fn build_create_body(&self, input: &CipherInput) -> Result<serde_json::Value> {
+    ///
+    /// `keys` is the fresh per-cipher key for the new item; the caller wraps
+    /// it with the account key and sends it as `cipher.key`.
+    fn build_create_body(
+        &self,
+        input: &CipherInput,
+        keys: &CryptoKeys,
+    ) -> Result<serde_json::Value> {
         let mut body = serde_json::json!({
             "type": input.cipher_type.as_u8(),
-            "name": self.encrypt_str(&input.name)?,
+            "name": encrypt_str_with(keys, &input.name)?,
         });
 
         if let Some(notes) = input.notes.as_deref() {
-            body["notes"] = serde_json::Value::String(self.encrypt_str(notes)?);
+            body["notes"] = serde_json::Value::String(encrypt_str_with(keys, notes)?);
         }
 
         let mut login = serde_json::Map::new();
         if let Some(u) = input.username.as_deref() {
             login.insert(
                 "username".into(),
-                serde_json::Value::String(self.encrypt_str(u)?),
+                serde_json::Value::String(encrypt_str_with(keys, u)?),
             );
         }
         if let Some(p) = input.password.as_deref() {
             login.insert(
                 "password".into(),
-                serde_json::Value::String(self.encrypt_str(p)?),
+                serde_json::Value::String(encrypt_str_with(keys, p)?),
             );
         }
         if let Some(t) = input.totp.as_deref() {
             login.insert(
                 "totp".into(),
-                serde_json::Value::String(self.encrypt_str(t)?),
+                serde_json::Value::String(encrypt_str_with(keys, t)?),
             );
         }
         if let Some(uri) = input.uri.as_deref() {
-            let enc_uri = self.encrypt_str(uri)?;
+            let enc_uri = encrypt_str_with(keys, uri)?;
             login.insert(
                 "uris".into(),
                 serde_json::json!([{ "uri": enc_uri, "match": null }]),
@@ -829,40 +1033,16 @@ impl VaultwardenSession {
         }
 
         if let Some(fields) = &input.fields {
-            body["fields"] = serde_json::Value::Array(self.encrypt_fields(fields)?);
+            body["fields"] = serde_json::Value::Array(encrypt_fields(fields, keys)?);
         }
 
         Ok(body)
     }
 
-    /// Encrypt a field list into the Bitwarden `fields` array shape.
-    fn encrypt_fields(&self, fields: &[FieldInput]) -> Result<Vec<serde_json::Value>> {
-        fields
-            .iter()
-            .map(|f| {
-                let ftype = match f.field_type.as_deref().unwrap_or("text") {
-                    "hidden" => 1,
-                    "boolean" => 2,
-                    "linked" => 3,
-                    _ => 0,
-                };
-                Ok(serde_json::json!({
-                    "name": self.encrypt_str(&f.name)?,
-                    "value": self.enc_opt(f.value.as_deref())?.unwrap_or_default(),
-                    "type": ftype,
-                    "linkedId": null,
-                }))
-            })
-            .collect()
-    }
-
-    /// Lazily build the write HTTP client. Mirrors the read client's HTTP policy.
+    /// Write HTTP client. It is the same client used for raw `/api/sync`, so
+    /// reads and writes share the read client's already-validated HTTP policy.
     fn write_client(&self) -> Result<reqwest::Client> {
-        crate::api_write::build_write_client(
-            // The read client already validated the scheme; reuse the same
-            // relaxed flag so a server that allows http:// reads allows writes.
-            self.server_url.starts_with("http://"),
-        )
+        Ok(self.http.clone())
     }
 
     /// Refresh the in-memory cipher cache after a successful write so the next
@@ -872,14 +1052,24 @@ impl VaultwardenSession {
     /// Soft-deleted ciphers (those carrying a `deletedDate`) are removed from
     /// the active cache rather than added, mirroring `decrypt_ciphers`' filter.
     async fn refresh_after_write(&self, cipher_json: serde_json::Value) -> Result<CipherEntry> {
+        // Capture `key` before deserialization drops it (the upstream `Cipher`
+        // model has no `key` member).
+        let cipher_key = cipher_json
+            .get("key")
+            .or_else(|| cipher_json.get("Key"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let cipher: Cipher = serde_json::from_value(cipher_json)
             .context("failed to parse cipher returned by server")?;
+        let cipher_keys = cipher_key
+            .map(|key| HashMap::from([(cipher.id.to_string(), key)]))
+            .unwrap_or_default();
 
         // Build folder map from cached folders, keeping the guard alive long
         // enough for the folder_map references to remain valid.
         let (entry, folder_id_str) = {
             let folder_guard = self.folders.try_read();
-            let folder_map: std::collections::HashMap<&str, &str> = folder_guard
+            let folder_map: HashMap<&str, &str> = folder_guard
                 .as_ref()
                 .map(|f| {
                     f.iter()
@@ -892,7 +1082,13 @@ impl VaultwardenSession {
                 .cipher_data
                 .as_ref()
                 .map(|d| {
-                    Self::cipher_to_entry_with_folders(&cipher, d, &self.crypto_keys, &folder_map)
+                    Self::cipher_to_entry_with_folders(
+                        &cipher,
+                        d,
+                        &self.crypto_keys,
+                        &folder_map,
+                        &cipher_keys,
+                    )
                 })
                 .ok_or_else(|| {
                     anyhow::anyhow!("server returned cipher with no decryptable data")
@@ -924,7 +1120,15 @@ impl VaultwardenSession {
     /// Create a new cipher. Returns the created entry.
     pub async fn create_cipher(&self, input: CipherInput) -> Result<CipherEntry> {
         let client = self.write_client()?;
-        let mut body = self.build_create_body(&input)?;
+        // Bitwarden wraps a fresh per-cipher key with the account key and
+        // encrypts the item fields with that item key.
+        let item_keys = crate::crypto::generate_symmetric_key()?;
+        let mut body = self.build_create_body(&input, &item_keys)?;
+        body["key"] = serde_json::Value::String(crate::crypto::encrypt_symmetric_key(
+            &item_keys,
+            self.crypto_keys.enc_key_bytes(),
+            self.crypto_keys.mac_key_bytes(),
+        )?);
         // Inject folderId if a folder was requested.
         if let Some(ref folder_name) = input.folder {
             let fid = self.ensure_folder_id(folder_name).await?;
@@ -969,16 +1173,28 @@ impl VaultwardenSession {
 
         let cipher_type = body.get("type").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
 
+        // Re-encrypt edited fields with the cipher's own key when it has one;
+        // otherwise use the account key. A corrupt/unwrappable key is an
+        // explicit error rather than a silent wrong-key write.
+        let item_keys = match body.get("key").and_then(|v| v.as_str()) {
+            Some(encrypted) => Some(
+                unwrap_cipher_key(&self.crypto_keys, encrypted)
+                    .with_context(|| format!("failed to unwrap cipher key for '{cipher_id}'"))?,
+            ),
+            None => None,
+        };
+        let keys = item_keys.as_ref().unwrap_or(&self.crypto_keys);
+
         // 2. Overlay plaintext edits, re-encrypting only changed values.
         //    Name: Some(name) = set, None = keep.
         if let Some(name) = edit.name.as_deref() {
-            body["name"] = serde_json::Value::String(self.enc_opt(Some(name))?.unwrap());
+            body["name"] = serde_json::Value::String(encrypt_str_with(keys, name)?);
         }
 
         //    Notes: Some(Some) = set, Some(None) = clear, None = keep.
         match &edit.notes {
             Some(Some(notes)) => {
-                body["notes"] = serde_json::Value::String(self.enc_opt(Some(notes))?.unwrap());
+                body["notes"] = serde_json::Value::String(encrypt_str_with(keys, notes)?);
             }
             Some(None) => {
                 body["notes"] = serde_json::Value::Null;
@@ -1009,8 +1225,7 @@ impl VaultwardenSession {
             ] {
                 match value {
                     Some(Some(v)) => {
-                        body["login"][key] =
-                            serde_json::Value::String(self.enc_opt(Some(v))?.unwrap());
+                        body["login"][key] = serde_json::Value::String(encrypt_str_with(keys, v)?);
                     }
                     Some(None) => {
                         body["login"][key] = serde_json::Value::Null;
@@ -1020,11 +1235,7 @@ impl VaultwardenSession {
             }
             match &edit.uri {
                 Some(Some(uri)) => {
-                    let enc_uri = crate::crypto::encrypt_string(
-                        uri,
-                        self.crypto_keys.enc_key_bytes(),
-                        self.crypto_keys.mac_key_bytes(),
-                    )?;
+                    let enc_uri = encrypt_str_with(keys, uri)?;
                     body["login"]["uris"] = serde_json::json!([{ "uri": enc_uri, "match": null }]);
                 }
                 Some(None) => {
@@ -1036,7 +1247,7 @@ impl VaultwardenSession {
 
         //    Custom fields: Some = replace the whole list, None = keep.
         if let Some(fields) = &edit.fields {
-            body["fields"] = serde_json::Value::Array(self.encrypt_fields(fields)?);
+            body["fields"] = serde_json::Value::Array(encrypt_fields(fields, keys)?);
         }
 
         // 3. Full-replace PUT with the merged body.

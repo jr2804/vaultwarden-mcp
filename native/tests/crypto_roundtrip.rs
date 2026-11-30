@@ -8,10 +8,13 @@
 
 mod common;
 
+use std::collections::HashMap;
+
 use vaultwarden_cli::crypto::CryptoKeys;
+use vaultwarden_cli::models::Cipher;
 use vaultwarden_mcp::VaultwardenSession;
 
-use common::{derive_test_keys, encrypt_str, make_login_cipher};
+use common::{derive_test_keys, encrypt_bytes, encrypt_str, make_login_cipher};
 
 #[test]
 fn decrypt_returns_original_plaintext_fields() {
@@ -36,6 +39,81 @@ fn decrypt_returns_original_plaintext_fields() {
     assert_eq!(e.username.as_deref(), Some("octocat"));
     assert_eq!(e.password.as_deref(), Some("p@ssw0rd!"));
     assert_eq!(e.uri.as_deref(), Some("https://github.com"));
+}
+
+#[test]
+fn per_cipher_key_decrypts_every_field() {
+    // A cipher-specific key: every field is encrypted with `item`, and the
+    // item key itself is wrapped with the account key as `cipher.key`.
+    let (account, _) = derive_test_keys();
+    let item = CryptoKeys::from_key_bytes([0x11; 32], [0x22; 32]);
+
+    let cipher_json = serde_json::json!({
+        "id": "cipher-item",
+        "type": 1,
+        "name": encrypt_str("Work VPN", &item),
+        "notes": encrypt_str("rotate quarterly", &item),
+        "fields": [
+            {
+                "name": encrypt_str("Environment", &item),
+                "value": encrypt_str("prod", &item),
+                "type": 0
+            },
+            {
+                "name": encrypt_str("API key", &item),
+                "value": encrypt_str("s3cr3t", &item),
+                "type": 1
+            },
+        ],
+        "login": {
+            "username": encrypt_str("vpn-user", &item),
+            "password": encrypt_str("vpn-pass", &item),
+            "totp": encrypt_str("otpauth://totp/vpn", &item),
+            "uris": [{ "uri": encrypt_str("https://vpn.test", &item), "match": 0 }],
+        },
+    });
+    let cipher: Cipher = serde_json::from_value(cipher_json).expect("deserialize cipher");
+
+    // Without the cipher key the account key cannot read any field.
+    let blind = VaultwardenSession::decrypt_ciphers(std::slice::from_ref(&cipher), &account);
+    assert!(blind[0].name.is_empty());
+    assert!(blind[0].decryption_error.is_some());
+
+    let mut item_bytes = Vec::new();
+    item_bytes.extend_from_slice(item.enc_key_bytes());
+    item_bytes.extend_from_slice(item.mac_key_bytes());
+    let cipher_keys = HashMap::from([(
+        "cipher-item".to_string(),
+        encrypt_bytes(
+            &item_bytes,
+            account.enc_key_bytes(),
+            account.mac_key_bytes(),
+        ),
+    )]);
+
+    let entries = VaultwardenSession::decrypt_ciphers_with_keys(
+        std::slice::from_ref(&cipher),
+        &account,
+        &cipher_keys,
+    );
+
+    assert_eq!(entries.len(), 1);
+    let e = &entries[0];
+    assert_eq!(e.decryption_error, None);
+    assert_eq!(e.name, "Work VPN");
+    assert_eq!(e.notes.as_deref(), Some("rotate quarterly"));
+    assert_eq!(e.username.as_deref(), Some("vpn-user"));
+    assert_eq!(e.password.as_deref(), Some("vpn-pass"));
+    assert_eq!(e.totp.as_deref(), Some("otpauth://totp/vpn"));
+    assert_eq!(e.uri.as_deref(), Some("https://vpn.test"));
+    let fields = e.fields.as_deref().expect("fields decrypted");
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].name, "Environment");
+    assert_eq!(fields[0].value.as_deref(), Some("prod"));
+    assert_eq!(fields[0].field_type, "text");
+    assert_eq!(fields[1].name, "API key");
+    assert_eq!(fields[1].value.as_deref(), Some("s3cr3t"));
+    assert_eq!(fields[1].field_type, "hidden");
 }
 
 #[test]

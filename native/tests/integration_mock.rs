@@ -269,6 +269,39 @@ fn login_response(
     login_cipher_json(keys, id, name, username, password, uri)
 }
 
+/// Deterministic per-cipher (item) key for tests.
+fn item_key(offset: u8) -> CryptoKeys {
+    let mut enc = [0u8; 32];
+    let mut mac = [0u8; 32];
+    for (i, (e, m)) in enc.iter_mut().zip(mac.iter_mut()).enumerate() {
+        *e = (i as u8).wrapping_mul(11).wrapping_add(offset);
+        *m = (i as u8).wrapping_mul(13).wrapping_add(offset);
+    }
+    CryptoKeys::from_key_bytes(enc, mac)
+}
+
+/// Wrap an item key with the account key, as `cipher.key` is stored.
+fn wrap_item_key(item: &CryptoKeys, account: &CryptoKeys) -> String {
+    vaultwarden_mcp::crypto::encrypt_symmetric_key(
+        item,
+        account.enc_key_bytes(),
+        account.mac_key_bytes(),
+    )
+    .expect("wrap item key")
+}
+
+/// Unwrap a `cipher.key` value with the account key (test-side inverse of
+/// `wrap_item_key`).
+fn unwrap_item_key(account: &CryptoKeys, wrapped: &str) -> CryptoKeys {
+    let bytes = account.decrypt(wrapped).expect("unwrap item key");
+    assert_eq!(bytes.len(), 64);
+    let mut enc = [0u8; 32];
+    let mut mac = [0u8; 32];
+    enc.copy_from_slice(&bytes[0..32]);
+    mac.copy_from_slice(&bytes[32..64]);
+    CryptoKeys::from_key_bytes(enc, mac)
+}
+
 /// Mount `GET /api/ciphers/{id}` returning the raw (encrypted) cipher JSON.
 /// `edit_cipher` fetches this before its full-replace PUT so type-specific
 /// data (card/identity/ssh) survives the edit.
@@ -334,6 +367,236 @@ async fn create_cipher_posts_encrypted_body_and_returns_entry() {
     // The created entry must be visible via search immediately (cache spliced).
     let found = session.search("New Site").await.expect("search");
     assert_eq!(found.len(), 1);
+}
+
+#[tokio::test]
+async fn per_cipher_key_is_unwrapped_for_read_and_search() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    let item = item_key(5);
+
+    let mut cipher = login(
+        &item,
+        "item-1",
+        "Item Key Site",
+        "item-user",
+        "item-pass",
+        "https://item.test",
+    );
+    cipher["key"] = serde_json::Value::String(wrap_item_key(&item, &keys));
+
+    mount_token(&mock, &protected_key).await;
+    mount_sync(&mock, &protected_key, vec![cipher]).await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let entry = session.get_cipher("item-1").await.expect("cipher found");
+    assert_eq!(entry.name, "Item Key Site");
+    assert_eq!(entry.username.as_deref(), Some("item-user"));
+    assert_eq!(entry.password.as_deref(), Some("item-pass"));
+    assert_eq!(entry.uri.as_deref(), Some("https://item.test"));
+    assert_eq!(entry.decryption_error, None);
+
+    let found = session.search("Item Key Site").await.expect("search");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "item-1");
+}
+
+#[tokio::test]
+async fn invalid_cipher_key_is_an_explicit_error_but_still_searchable_by_id() {
+    let mock = MockServer::start().await;
+    let (_, protected_key) = derive_test_keys();
+    let item = item_key(7);
+
+    let mut cipher = login(&item, "bad-1", "Hidden Name", "u", "p", "https://bad.test");
+    cipher["key"] = serde_json::Value::String("2.invalid|cipher|key".into());
+
+    mount_token(&mock, &protected_key).await;
+    mount_sync(&mock, &protected_key, vec![cipher]).await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let error = session
+        .get_cipher("bad-1")
+        .await
+        .expect_err("get_cipher must fail");
+    assert!(
+        format!("{error:#}").contains("decryption failed for cipher 'bad-1'"),
+        "unexpected error: {error:#}"
+    );
+
+    // Search still surfaces the entry by id, with an explicit error marker.
+    let found = session.search("bad-1").await.expect("search");
+    assert_eq!(found.len(), 1);
+    assert!(found[0].decryption_error.is_some());
+    assert!(found[0].name.is_empty());
+}
+
+#[tokio::test]
+async fn create_cipher_sends_item_key_and_encrypts_fields_with_it() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+    mount_sync(&mock, &protected_key, vec![]).await;
+
+    // The server echoes a user-key-encrypted cipher; the request body is the
+    // part under test here.
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .and(header("authorization", "Bearer test-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(login_response(
+            &keys,
+            "new-item",
+            "Created Item",
+            "created-user",
+            "created-pass",
+            "https://created.test",
+        )))
+        .mount(&mock)
+        .await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let entry = session
+        .create_cipher(CipherInput {
+            cipher_type: WriteCipherType::Login,
+            name: "Created Item".into(),
+            username: Some("created-user".into()),
+            password: Some("created-pass".into()),
+            uri: Some("https://created.test".into()),
+            totp: None,
+            notes: None,
+            fields: None,
+            folder: None,
+        })
+        .await
+        .expect("create");
+
+    assert_eq!(entry.name, "Created Item");
+
+    let requests = mock.received_requests().await.expect("requests");
+    let post = requests
+        .iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/api/ciphers")
+        .expect("create request");
+    let body: serde_json::Value = serde_json::from_slice(&post.body).expect("json body");
+
+    let wrapped = body["key"]
+        .as_str()
+        .expect("create body carries cipher.key");
+    let item = unwrap_item_key(&keys, wrapped);
+    assert_eq!(
+        item.decrypt_to_string(body["name"].as_str().expect("name"))
+            .expect("name decrypts"),
+        "Created Item"
+    );
+    assert_eq!(
+        item.decrypt_to_string(body["login"]["username"].as_str().expect("username"))
+            .expect("username decrypts"),
+        "created-user"
+    );
+}
+
+#[tokio::test]
+async fn create_cipher_error_includes_server_response() {
+    let mock = MockServer::start().await;
+    let (_, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+    mount_sync(&mock, &protected_key, vec![]).await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "message": "server rejected the cipher"
+        })))
+        .mount(&mock)
+        .await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let error = session
+        .create_cipher(CipherInput {
+            cipher_type: WriteCipherType::Login,
+            name: "Nope".into(),
+            username: None,
+            password: None,
+            uri: None,
+            totp: None,
+            notes: None,
+            fields: None,
+            folder: None,
+        })
+        .await
+        .expect_err("create must fail");
+
+    let chain = format!("{error:#}");
+    assert!(
+        chain.contains("server rejected the cipher"),
+        "server response missing from error chain: {chain}"
+    );
+}
+
+#[tokio::test]
+async fn edit_cipher_reencrypts_with_the_cipher_item_key() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    let item = item_key(9);
+
+    let mut cipher = login(&item, "edit-item", "Old Name", "u", "p", "https://e.test");
+    cipher["key"] = serde_json::Value::String(wrap_item_key(&item, &keys));
+
+    mount_token(&mock, &protected_key).await;
+    mount_sync(&mock, &protected_key, vec![cipher.clone()]).await;
+    mount_get_cipher(&mock, cipher.clone()).await;
+
+    let mut updated = login(&item, "edit-item", "New Name", "u", "p", "https://e.test");
+    updated["key"] = cipher["key"].clone();
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/edit-item"))
+        .and(header("authorization", "Bearer test-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(updated))
+        .mount(&mock)
+        .await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let entry = session
+        .edit_cipher(
+            "edit-item",
+            CipherEdit {
+                name: Some("New Name".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("edit");
+
+    assert_eq!(entry.name, "New Name");
+    assert_eq!(entry.decryption_error, None);
+
+    let requests = mock.received_requests().await.expect("requests");
+    let put = requests
+        .iter()
+        .find(|r| r.method.as_str() == "PUT" && r.url.path() == "/api/ciphers/edit-item")
+        .expect("edit request");
+    let body: serde_json::Value = serde_json::from_slice(&put.body).expect("json body");
+    let sent_key = unwrap_item_key(&keys, body["key"].as_str().expect("key preserved"));
+    assert_eq!(
+        sent_key
+            .decrypt_to_string(body["name"].as_str().expect("name"))
+            .expect("name decrypts with item key"),
+        "New Name"
+    );
 }
 
 #[tokio::test]

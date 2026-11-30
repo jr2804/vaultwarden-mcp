@@ -10,6 +10,18 @@ All notable changes to this project will be documented in this file.
   through the `tracing` crate instead of `println!`, respecting `RUST_LOG`
   (default level: `info`). See the "Log level" section in `docs/configuration.md`.
 
+### Fixed
+
+- Ciphers that carry their own key (`cipher.key`) now decrypt: `get_cipher`
+  returns the real fields instead of an entry named after its id with every
+  field null, and `search` finds them by name. An entry that still cannot be
+  decrypted is kept with a `decryption_error` instead of being hidden.
+- `get_cipher` and `search` now decrypt TOTP seeds, SSH key fields, and custom
+  field names, which were previously returned as encrypted strings.
+- `create_cipher` and `edit_cipher` encrypt with a per-cipher key. Tool errors
+  now include the full error chain, so a rejected write shows the server's
+  response text.
+
 ## 2026.8.0 (2026-08-05)
 
 ### Added
