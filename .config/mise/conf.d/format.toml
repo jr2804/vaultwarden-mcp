@@ -1,8 +1,8 @@
 [tasks.format]
-description = "Format code (cargo fmt, ruff, isort, undersort)"
+description = "Format code (cargo fmt, ruff, isort, pyreorder)"
 run = [
 	"cargo fmt --manifest-path native/Cargo.toml",
-	"undersort tests",
+	"pyreorder run --no-fail tests",
 	"ruff format tests",
 	"ruff check tests --select I --fix",
 ]
