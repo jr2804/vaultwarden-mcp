@@ -23,9 +23,10 @@ for writes.
 - `native/src/secrets.rs` — secretspec 0.18 runtime integration (resolve manifest + look up `secret://` values)
 - `native/src/crypto.rs` — production symmetric encrypt (`2.{iv}|{ct}|{mac}`, random IV);
   needed because `vaultwarden-cli`'s `CryptoKeys` exposes decrypt but not encrypt
-- `native/src/api_write.rs` — thin write HTTP client (POST/PUT/DELETE on `/api/ciphers`
-  and `/api/folders`); exists because `vaultwarden-cli`'s `ApiClient` is read-only
-  with private fields
+- `native/src/api_write.rs` — thin HTTP client: raw `GET /api/sync` (captures
+  per-cipher `key`, which the typed `vaultwarden-cli` `Cipher` model drops) plus
+  POST/PUT/DELETE on `/api/ciphers` and `/api/folders`; exists because
+  `vaultwarden-cli`'s `ApiClient` is read-only with private fields
 - `native/Cargo.toml` — deps, features (`http` default), `[dev-dependencies]` for tests
 - `native/tests/common/mod.rs` — shared test fixtures (key derivation + cipher encryption helpers)
 - `native/tests/crypto_roundtrip.rs` — **Tier 1**: offline crypto round-trip (no server, no Docker)
@@ -65,6 +66,16 @@ for writes.
   to No Folder. Folder list is cached in-session and spliced on writes.
   `delete_folder` relies on server behavior (entries move to No Folder); password
   entries must be deleted explicitly.
+- Per-cipher-key contract: raw `/api/sync` JSON is parsed once to capture
+  `cipher.key` (upstream `Cipher` has no `key` field). A cipher with a key is
+  decrypted with the unwrapped 64-byte item key; a cipher without one uses the
+  account key. `create_cipher` generates a fresh item key, wraps it as `key`, and
+  encrypts fields with it; `edit_cipher` reuses the cipher's existing key and
+  fails explicitly if it cannot be unwrapped. Decryption failures never fall
+  back to the cipher id as the name: the entry keeps `decryption_error`, remains
+  searchable by id, and `get_cipher` returns
+  `decryption failed for cipher '<id>': …`. MCP write errors use the full anyhow
+  chain (`{e:#}`) so the server response body is visible.
 - `VaultwardenSession::decrypt_ciphers` / `cipher_to_entry` are `pub` so integration
   tests can exercise the decrypt path against fixtures without a live server.
 - Tests are Docker-free and network-free: Tier 1 is pure crypto; Tier 2 uses

@@ -24,8 +24,35 @@ use cbc::Encryptor as CbcEnc;
 use hmac::{Hmac, KeyInit, Mac};
 use rand::Rng;
 use sha2::Sha256;
+use vaultwarden_cli::crypto::CryptoKeys;
 
 type Aes256CbcEnc = CbcEnc<aes::Aes256>;
+
+/// Generate a fresh 64-byte symmetric key (32-byte encryption key + 32-byte
+/// MAC key) for a cipher. Bitwarden clients wrap this key with the account key
+/// and store it in `cipher.key`; the item fields are then encrypted with it.
+pub fn generate_symmetric_key() -> Result<CryptoKeys> {
+    let mut bytes = [0u8; 64];
+    rand::rng().fill_bytes(&mut bytes);
+    let mut enc_key = [0u8; 32];
+    let mut mac_key = [0u8; 32];
+    enc_key.copy_from_slice(&bytes[0..32]);
+    mac_key.copy_from_slice(&bytes[32..64]);
+    Ok(CryptoKeys::from_key_bytes(enc_key, mac_key))
+}
+
+/// Wrap a cipher key with the account symmetric key so it can be sent as
+/// `cipher.key`. The plaintext is raw key bytes, not UTF-8.
+pub fn encrypt_symmetric_key(
+    key: &CryptoKeys,
+    enc_key: &[u8; 32],
+    mac_key: &[u8; 32],
+) -> Result<String> {
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(key.enc_key_bytes());
+    bytes.extend_from_slice(key.mac_key_bytes());
+    encrypt_bytes(&bytes, enc_key, mac_key)
+}
 
 /// Encrypt `plaintext` with the account symmetric key and return the
 /// `2.{iv}|{ct}|{mac}` ciphertext string the Vaultwarden API expects.
@@ -33,13 +60,17 @@ type Aes256CbcEnc = CbcEnc<aes::Aes256>;
 /// `enc_key` / `mac_key` come from [`vaultwarden_cli::crypto::CryptoKeys`]'s
 /// public `enc_key_bytes()` / `mac_key_bytes()` accessors.
 pub fn encrypt_string(plaintext: &str, enc_key: &[u8; 32], mac_key: &[u8; 32]) -> Result<String> {
+    encrypt_bytes(plaintext.as_bytes(), enc_key, mac_key)
+}
+
+fn encrypt_bytes(plaintext: &[u8], enc_key: &[u8; 32], mac_key: &[u8; 32]) -> Result<String> {
     // 16-byte random IV — critical for semantic security. The upstream test
     // helper uses a fixed IV for determinism; production must not.
     let mut iv = [0u8; 16];
     rand::rng().fill_bytes(&mut iv);
 
     // PKCS#7 encrypt in place. `buf` is grown to a block-aligned size.
-    let mut buf = plaintext.as_bytes().to_vec();
+    let mut buf = plaintext.to_vec();
     let msg_len = buf.len();
     buf.resize(msg_len + 16, 0);
 

@@ -275,7 +275,7 @@ impl ServerHandler for VaultwardenMcpServer {
                     let entries = session
                         .search(&params.query)
                         .await
-                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                        .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
                     for entry in entries {
                         results.push(serde_json::to_value(entry.clone()).unwrap_or(
                             serde_json::json!({"id": entry.id, "error": "serialization failed"}),
@@ -304,7 +304,7 @@ impl ServerHandler for VaultwardenMcpServer {
                     .1
                     .get_cipher(&params.cipher_id)
                     .await
-                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+                    .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?;
                 drop(guard);
                 Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&entry).unwrap_or_else(|_| "{}".into()),
@@ -326,7 +326,7 @@ impl ServerHandler for VaultwardenMcpServer {
                     let summary = session
                         .sync()
                         .await
-                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                        .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
                     summaries.push(serde_json::json!({
                         "account": label,
                         "email": summary.email,
@@ -367,7 +367,7 @@ impl ServerHandler for VaultwardenMcpServer {
                 let entry = session
                     .create_cipher(params.input)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
                 drop(guard);
                 Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&entry).unwrap_or_else(|_| "{}".into()),
@@ -383,7 +383,7 @@ impl ServerHandler for VaultwardenMcpServer {
                 let entry = session
                     .edit_cipher(&params.cipher_id, params.input)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
                 drop(guard);
                 Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&entry).unwrap_or_else(|_| "{}".into()),
@@ -399,7 +399,7 @@ impl ServerHandler for VaultwardenMcpServer {
                 let entry = session
                     .soft_delete_cipher(&params.cipher_id)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
                 drop(guard);
                 Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&entry).unwrap_or_else(|_| "{}".into()),
@@ -415,7 +415,7 @@ impl ServerHandler for VaultwardenMcpServer {
                 session
                     .delete_cipher(&params.cipher_id)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
                 drop(guard);
                 let msg = serde_json::json!({"cipher_id": params.cipher_id, "deleted": true});
                 Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -432,7 +432,7 @@ impl ServerHandler for VaultwardenMcpServer {
                 let entry = session
                     .restore_cipher(&params.cipher_id)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
                 drop(guard);
                 Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&entry).unwrap_or_else(|_| "{}".into()),
@@ -493,7 +493,7 @@ impl ServerHandler for VaultwardenMcpServer {
                 let entry = session
                     .create_folder(&params.name)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
                 drop(guard);
                 Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&entry).unwrap_or_else(|_| "{}".into()),
@@ -509,7 +509,7 @@ impl ServerHandler for VaultwardenMcpServer {
                 let entry = session
                     .edit_folder(&params.name, &params.new_name)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
                 drop(guard);
                 Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&entry).unwrap_or_else(|_| "{}".into()),
@@ -525,7 +525,7 @@ impl ServerHandler for VaultwardenMcpServer {
                 session
                     .delete_folder(&params.name)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
                 drop(guard);
                 Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&serde_json::json!({"deleted": true}))

@@ -26,11 +26,12 @@ what you pass as `account` to the other tools.
 
 ### `search`
 
-Find entries by case-insensitive substring match on name, username, or URI.
+Find entries by case-insensitive substring match on name, username, URI, or
+cipher id.
 
 | Param | Type | Required | Notes |
 |-------|------|----------|-------|
-| `query` | string | yes | matched against name, username, URI |
+| `query` | string | yes | matched against name, username, URI, and cipher id |
 | `account` | string | no | omit to search across all connected vaults |
 
 **Returns:** a JSON array of entries. **Passwords are `null`** in search
@@ -55,6 +56,10 @@ results by design — call `get_cipher` for the secret:
 ]
 ```
 
+An entry the server could not decrypt still appears in results (matched by id)
+with `"name": ""` and a `"decryption_error"` string explaining what failed.
+It is reported, never silently dropped or renamed to its id.
+
 ### `get_cipher`
 
 Fetch a single entry by id, with all fields decrypted (including the password).
@@ -66,6 +71,9 @@ Fetch a single entry by id, with all fields decrypted (including the password).
 
 **Returns:** one entry object (same shape as a `search` element, but `password`
 / `totp` / `notes` / `fields` are populated).
+
+**Errors:** an entry with a `decryption_error` fails with
+`decryption failed for cipher '<id>': …` rather than returning empty fields.
 
 ### `sync`
 

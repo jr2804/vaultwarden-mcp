@@ -103,6 +103,29 @@ pub async fn create_cipher(
     .await
 }
 
+/// `GET /api/sync` — fetch the raw sync JSON.
+///
+/// The typed `vaultwarden-cli` `SyncResponse` drops per-cipher `key` fields
+/// (its `Cipher` model has no `key` member), so the read path parses the raw
+/// response here and extracts `cipher.key` separately before deserializing.
+pub async fn get_sync_raw(client: &Client, base_url: &str, access_token: &str) -> Result<Value> {
+    let url = format!("{}/api/sync", base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .bearer_auth(access_token)
+        .header(
+            "bitwarden-client-version",
+            env!("CARGO_PKG_VERSION").to_string(),
+        )
+        .send()
+        .await
+        .context("failed to send sync request")?;
+    let resp = ensure_success(resp, "sync").await?;
+    resp.json::<Value>()
+        .await
+        .context("failed to parse sync response")
+}
+
 /// `GET /api/ciphers/{id}` — fetch a single cipher's raw (encrypted) JSON.
 ///
 /// `edit_cipher` uses this before its full-replace PUT so type-specific data

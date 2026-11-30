@@ -35,9 +35,9 @@ operations.
 |-----------|------|----------------|
 | **CLI** | `main.rs` | Argument parsing (clap), transport selection, server bootstrap |
 | **MCP Server** | `mcp.rs` | `ServerHandler` trait: `list_tools()`, `call_tool()`, `get_info()`, write-tool param structs |
-| **Vault Client** | `lib.rs` | REST API client (login, sync, search), crypto (key derivation, decrypt), cipher + folder write methods |
-| **Field encryption** | `crypto.rs` | Production symmetric encrypt for vault writes (`2.{iv}\|{ct}\|{mac}`, random IV) |
-| **Write HTTP client** | `api_write.rs` | POST/PUT/DELETE on `/api/ciphers` and `/api/folders` (read endpoints come from `vaultwarden-cli`) |
+| **Vault Client** | `lib.rs` | REST API client (login, sync, search), crypto (key derivation, per-cipher key unwrap, decrypt), cipher + folder write methods |
+| **Field encryption** | `crypto.rs` | Production symmetric encrypt for vault writes (`2.{iv}\|{ct}\|{mac}`, random IV); wraps fresh per-cipher keys |
+| **Write HTTP client** | `api_write.rs` | Raw `GET /api/sync` (captures per-cipher `key`) plus POST/PUT/DELETE on `/api/ciphers` and `/api/folders` (typed reads come from `vaultwarden-cli`) |
 | **Config loader** | `config.rs` | TOML parse, env-var merge, `secret://` resolution |
 | **secretspec resolver** | `secrets.rs` | secretspec 0.18 manifest load + `secret://` value lookup |
 
@@ -58,16 +58,22 @@ operations.
    owner-only token/key cache when available (refresh if needed) → sync → reuse
    the derived key, or perform client-credentials login → sync → PBKDF2 →
    decrypt symmetric key on a cold cache (wrong password aborts via the
-   verifier/HMAC check) → decrypt all ciphers
+   verifier/HMAC check) → unwrap each `cipher.key` with the account key →
+   decrypt all cipher fields with the resulting item key (account key only
+   when a cipher has no `key`)
 3. **Client connects** → Rust binary via stdio (subprocess) or HTTP
 4. **`initialize` handshake** → Server advertises tools:
    - **Read**: `search`, `get_cipher`, `sync`, `list_accounts`
    - **Write**: `create_cipher`, `edit_cipher`, `soft_delete_cipher`, `delete_cipher`, `restore_cipher`
    - **Folders**: `list_folders`, `get_folder_id`, `create_folder`, `edit_folder`, `delete_folder`
-5. **Read tool call** → decrypts in-memory from the cached sync; `get_cipher` and `search` never re-hit the server
-6. **Write tool call** → encrypt each field with the session symmetric key →
-   POST/PUT/DELETE to `/api/ciphers` → splice the returned cipher into the
-   in-memory cache (so the next `search` reflects it immediately)
+5. **Read tool call** → decrypts in-memory from the cached sync; `get_cipher`
+   and `search` never re-hit the server. A cipher whose key cannot be
+   unwrapped keeps its id in `search` results with a `decryption_error`;
+   `get_cipher` returns `decryption failed for cipher '<id>': …`
+6. **Write tool call** → generate a fresh per-cipher key, encrypt each field
+   with it, wrap it as `cipher.key` → POST/PUT/DELETE to `/api/ciphers` →
+   splice the returned cipher into the in-memory cache (so the next `search`
+   reflects it immediately)
 7. **Folder auto-create** → `create_cipher`/`edit_cipher` resolve a `folder` name
    to its id; a name that doesn't exist is created via `POST /api/folders`
    (write-locked), and the folder is spliced into the in-session folder cache
@@ -80,7 +86,8 @@ On a cold cache, each `VaultwardenSession`:
 - Sync vault → profile email
 - Derive master key via PBKDF2(password, email, kdf_iterations)
 - Decrypt vault key → `CryptoKeys` (HMAC-verified — wrong password aborts here)
-- Test-decrypt all ciphers (abort on HMAC failure)
+- Decrypt the vault's folders and ciphers; a cipher that cannot be decrypted is
+  kept with a `decryption_error` instead of aborting the connection
 - Persist only short-lived tokens, the derived symmetric key, and a password verifier in an owner-only cache
 
 On a warm cache, the password verifier is checked first. The session refreshes an
@@ -97,7 +104,12 @@ password KDF.
   mismatch caught immediately via the cache password verifier or HMAC check on
   the symmetric key
 - **Per-account sessions** — isolated `VaultwardenSession` per identity, multi-account via session pool
-- **Metadata-only in search** — `search` decrypts name + username only; full decrypt requires `get_cipher` by ID
+- **Per-cipher keys** — ciphers that carry a `key` are decrypted with the
+  unwrapped item key, not the account key; `create_cipher` always generates a
+  fresh item key and `edit_cipher` reuses the cipher's existing key
+- **Metadata-only in search** — `search` matches name, URI, username, and
+  cipher id against the in-memory decrypted cache; a full entry (or an
+  explicit decryption error) comes from `get_cipher` by ID
 - **Secret resolution stays in memory** — `secret://` references resolve via
   secretspec at startup into memory; resolved values are never logged
   (`print-config` redacts them as `***`). The master password and client secret
@@ -114,7 +126,7 @@ password KDF.
 | `rmcp` v3.1 | MCP v3.0 protocol implementation (ServerHandler, stdio/HTTP transport) |
 | `vaultwarden-cli` | Bitwarden REST API **read** client, PBKDF2 key derivation, symmetric key decrypt |
 | `secretspec` 0.18 | `secret://` resolution (providers: env, dotenv, keyring, bw, age, kdbx) |
-| `reqwest` | Write-path HTTP client (POST/PUT/DELETE on `/api/ciphers` and `/api/folders`) |
+| `reqwest` | Raw `GET /api/sync` and write-path HTTP client (POST/PUT/DELETE on `/api/ciphers` and `/api/folders`) |
 | `aes` / `cbc` / `hmac` / `sha2` / `base64` | Field encryption for vault writes |
 | `clap` | CLI argument parsing |
 | `tokio` | Async runtime |
