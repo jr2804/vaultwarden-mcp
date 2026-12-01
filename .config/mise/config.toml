@@ -21,7 +21,6 @@ ripgrep = "latest"
 
 # github CLI to get latest release of vaultwarden for integration tests
 "github:cli/cli" = "latest"
-zig = "latest"
 
 
 [settings.npm]
