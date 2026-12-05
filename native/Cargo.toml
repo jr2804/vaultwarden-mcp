@@ -14,7 +14,7 @@ http = ["rmcp/transport-streamable-http-server", "dep:axum", "dep:tower"]
 [dependencies]
 vaultwarden-cli = { git = "https://github.com/haydonryan/vaultwarden-cli.git", rev = "96cdd0dfc04d04223ec88f8ab0dd217dc0e9beb8" }
 rmcp = { version = "3", features = ["schemars", "transport-io", "transport-streamable-http-server"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 anyhow = { version = "1", features = ["std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"

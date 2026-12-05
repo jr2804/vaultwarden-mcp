@@ -11,9 +11,20 @@ All notable changes to this project will be documented in this file.
 - Session cache: within the cache lifetime, a restart reuses the stored access
   and refresh tokens and derived keys instead of logging in again.
   `--session-cache-ttl` or `VAULTWARDEN_SESSION_CACHE_TTL` sets the lifetime
-  (default 1800 seconds, `0` disables the cache) and `VAULTWARDEN_MCP_CACHE_DIR`
+  (default 86400 seconds, `0` disables the cache) and `VAULTWARDEN_MCP_CACHE_DIR`
   overrides the cache directory. The password is not stored. See "Session
   cache" in `docs/configuration.md`.
+- Concurrent servers share one login: the login is single-flighted through an
+  advisory lock on the shared cache directory, so N agent profiles starting at
+  once cost one `client_credentials` login instead of N. A login rejected by
+  Vaultwarden's rate limiter (`429 Too many login requests`) is retried with a
+  jittered back-off instead of failing the server start.
+  `--session-lock-timeout` or `VAULTWARDEN_SESSION_LOCK_TIMEOUT` bounds the
+  wait for the lock (default 30 seconds).
+- A systemd user unit for the shared Streamable HTTP daemon ships in
+  `native/systemd/vaultwarden-mcp.service`; `mise run install-service`
+  installs and enables it. One daemon serving `http://127.0.0.1:8080/mcp`
+  holds a single session and syncs the vault once for all clients.
 - `--secretspec-manifest` and `SECRETSPEC_MANIFEST` select the secretspec
   manifest file.
 - The `age` and `kdbx` secretspec providers are compiled in.

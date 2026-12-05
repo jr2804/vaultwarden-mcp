@@ -1,0 +1,30 @@
+# Shared vaultwarden-mcp daemon (Streamable HTTP).
+#
+# Install as a user unit:
+#   cp native/systemd/vaultwarden-mcp.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now vaultwarden-mcp.service
+#
+# Point every MCP client at http://127.0.0.1:8080/mcp — one process then serves
+# all of them with a single login, a single vault sync, and one in-memory
+# vault. See docs/configuration.md → "Shared daemon (Streamable HTTP)".
+#
+# Secrets come from the environment file; keep it owner-only (chmod 600).
+[Unit]
+Description=vaultwarden-mcp (Streamable HTTP daemon)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/vaultwarden-mcp serve --transport http --host 127.0.0.1 --port 8080
+Environment=VAULTWARDEN_SESSION_CACHE_DIR=%h/.cache/vaultwarden-mcp
+EnvironmentFile=-%h/.config/vaultwarden-mcp/daemon.env
+Restart=on-failure
+RestartSec=5
+# The transport has no authentication — keep it on the loopback interface.
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

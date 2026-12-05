@@ -24,3 +24,4 @@ Acts as simple long-term memory for the project.
 | 2026-11-25 | Add redacted `print-config` JSON formats | Preserve text output while enabling scripted config inspection. | 621e0dd |
 | 2026-11-25 | Persist an owner-only session token/key cache | Reuse authentication while retaining password verification and auth invalidation. | 621e0dd |
 | 2026-11-30 | Read/write per-cipher keys via raw sync | Upstream `Cipher` drops `cipher.key`; item keys fix null fields and invisible items. | cfd6747 |
+| 2026-12-05 | Single-flight the Vaultwarden login across processes; retry 429 logins | Server limits `connect/token` per IP (burst 10/60 s) and `client_credentials` has no refresh token, so N parallel agent servers each spent a login token. `flock` + cache re-check → one login; back-off on 429. | pending |

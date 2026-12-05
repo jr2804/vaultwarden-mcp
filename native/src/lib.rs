@@ -6,11 +6,13 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use session_cache::{
     AuthState, SessionCache, SessionCacheOptions, encrypted_key_hash, is_auth_error, unix_timestamp,
 };
+use session_lock::SessionLock;
 use vaultwarden_cli::models::{Cipher, CipherData, FieldType, Folder, SyncResponse, TokenResponse};
 use vaultwarden_cli::{
     api::ApiClient,
@@ -23,6 +25,20 @@ pub mod crypto;
 pub mod mcp;
 pub mod secrets;
 pub mod session_cache;
+pub mod session_lock;
+
+/// Back-off schedule for a rate-limited (HTTP 429) login attempt.
+///
+/// Vaultwarden answers `429 Too many login requests` once its per-IP login
+/// budget is exhausted; the limiter refills a token every few seconds, so a
+/// short jittered back-off is enough to get through.
+const LOGIN_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+];
 
 /// A connected vaultwarden session with decrypted cipher access.
 pub struct VaultwardenSession {
@@ -32,12 +48,38 @@ pub struct VaultwardenSession {
     client_id: String,
     client_secret: String,
     cache: SessionCache,
+    lock: SessionLock,
     email: String,
     encrypted_key_hash: [u8; 32],
     server_url: String,
     crypto_keys: CryptoKeys,
     ciphers: tokio::sync::RwLock<Vec<CipherEntry>>,
     folders: tokio::sync::RwLock<Vec<FolderEntry>>,
+}
+
+/// A session restored from the shared on-disk cache.
+struct CachedSessionParts {
+    auth: AuthState,
+    crypto_keys: CryptoKeys,
+    email: String,
+    encrypted_key_hash: [u8; 32],
+}
+
+/// How a session was obtained: from the shared cache, or from a fresh login.
+enum Acquired {
+    Cached {
+        auth: AuthState,
+        crypto_keys: CryptoKeys,
+        email: String,
+        key_hash: [u8; 32],
+    },
+    Fresh {
+        auth: AuthState,
+        sync: Box<SyncResponse>,
+        cipher_keys: HashMap<String, String>,
+        crypto_keys: CryptoKeys,
+        encrypted_key: String,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -107,6 +149,11 @@ impl VaultwardenSession {
     }
 
     /// Connect using an optional persistent token/key cache.
+    ///
+    /// Token acquisition is single-flighted across processes: when several
+    /// servers start at once (one per agent profile or session), only one
+    /// performs the rate-limited login and the others wait for it and reuse
+    /// the session cache it wrote.
     pub async fn new_with_cache(
         server: &str,
         client_id: &str,
@@ -121,99 +168,26 @@ impl VaultwardenSession {
         );
         let http = crate::api_write::build_write_client(server.starts_with("http://"))?;
         let server_url = server.to_string();
-        let cache = SessionCache::new(cache_options, server, client_id, label, password);
-        let now = unix_timestamp()?;
-        let mut cached = match cache.load() {
-            Ok(cached) => cached,
-            Err(error) => {
-                tracing::warn!("ignoring session cache for account '{label}': {error:#}");
-                None
-            }
-        };
-        let mut refreshed = false;
+        let cache = SessionCache::new(cache_options.clone(), server, client_id, label, password);
+        let lock = SessionLock::new(
+            cache_options.directory(),
+            &cache.account_hash(),
+            cache_options.lock_timeout(),
+        );
 
-        let (auth, sync, cipher_keys, crypto_keys, encrypted_key, from_cache) = loop {
-            let Some(mut current) = cached.take() else {
-                let (auth, sync, cipher_keys, crypto_keys, encrypted_key) =
-                    Self::authenticate_and_sync(
-                        &api,
-                        &http,
-                        server,
-                        client_id,
-                        client_secret,
-                        password,
-                    )
-                    .await?;
-                break (auth, sync, cipher_keys, crypto_keys, encrypted_key, false);
-            };
-
-            if current.auth.needs_refresh(now) {
-                let refresh_token = current.auth.refresh_token.clone();
-                let Some(refresh_token) = refresh_token else {
-                    cache
-                        .invalidate()
-                        .context("failed to invalidate session cache")?;
-                    cached = None;
-                    continue;
-                };
-                match api.refresh_token(&refresh_token).await {
-                    Ok(token) => {
-                        current.auth = AuthState::from_token(&token, Some(refresh_token))?;
-                        refreshed = true;
-                    }
-                    Err(error) if is_auth_error(&error) => {
-                        cache
-                            .invalidate()
-                            .context("failed to invalidate session cache")?;
-                        cached = None;
-                        continue;
-                    }
-                    Err(error) => {
-                        return Err(error).context("failed to refresh vaultwarden session");
-                    }
-                }
-            }
-
-            let (sync, cipher_keys) =
-                match Self::fetch_sync(&http, &server_url, &current.auth.access_token).await {
-                    Ok(result) => result,
-                    Err(error) if is_auth_error(&error) => {
-                        cache
-                            .invalidate()
-                            .context("failed to invalidate session cache")?;
-                        cached = None;
-                        continue;
-                    }
-                    Err(error) => {
-                        return Err(error).context("failed to sync vault — cached session");
-                    }
-                };
-            if sync.profile.email == current.email
-                && sync
-                    .profile
-                    .key
-                    .as_deref()
-                    .is_some_and(|key| encrypted_key_hash(key) == current.encrypted_key_hash)
-            {
-                let encrypted_key = sync
-                    .profile
-                    .key
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("no encrypted key in profile"))?;
-                break (
-                    current.auth,
-                    sync,
-                    cipher_keys,
-                    current.crypto_keys,
-                    encrypted_key,
-                    true,
-                );
-            }
-            cache
-                .invalidate()
-                .context("failed to invalidate session cache")?;
-            cached = None;
-        };
+        let (auth, sync, cipher_keys, crypto_keys, encrypted_key, from_cache) =
+            Self::acquire_session(
+                &api,
+                &http,
+                &cache,
+                &lock,
+                server,
+                client_id,
+                client_secret,
+                password,
+                label,
+            )
+            .await?;
 
         let email = sync.profile.email.clone();
         let encrypted_key_hash = encrypted_key_hash(&encrypted_key);
@@ -252,12 +226,6 @@ impl VaultwardenSession {
             );
         }
 
-        if (!from_cache || refreshed)
-            && let Err(error) = cache.save(&auth, &email, encrypted_key_hash, &crypto_keys)
-        {
-            tracing::warn!("failed to persist session cache for account '{label}': {error:#}");
-        }
-
         Ok(Self {
             api,
             http,
@@ -265,6 +233,7 @@ impl VaultwardenSession {
             client_id: client_id.to_string(),
             client_secret: client_secret.to_string(),
             cache,
+            lock,
             email,
             encrypted_key_hash,
             server_url,
@@ -272,6 +241,219 @@ impl VaultwardenSession {
             ciphers: tokio::sync::RwLock::new(entries),
             folders: tokio::sync::RwLock::new(folder_entries),
         })
+    }
+
+    /// Obtain an authenticated session, reusing the shared cache when it is
+    /// still usable and single-flighting the login across processes.
+    #[allow(clippy::too_many_arguments)]
+    async fn acquire_session(
+        api: &ApiClient,
+        http: &reqwest::Client,
+        cache: &SessionCache,
+        lock: &SessionLock,
+        server: &str,
+        client_id: &str,
+        client_secret: &str,
+        password: &str,
+        label: &str,
+    ) -> Result<(
+        AuthState,
+        SyncResponse,
+        HashMap<String, String>,
+        CryptoKeys,
+        String,
+        bool,
+    )> {
+        loop {
+            match Self::obtain_auth(
+                api,
+                http,
+                cache,
+                lock,
+                server,
+                client_id,
+                client_secret,
+                password,
+                label,
+            )
+            .await?
+            {
+                // A fresh login already synced the vault inside the lock.
+                Acquired::Fresh {
+                    auth,
+                    sync,
+                    cipher_keys,
+                    crypto_keys,
+                    encrypted_key,
+                } => {
+                    return Ok((auth, *sync, cipher_keys, crypto_keys, encrypted_key, false));
+                }
+                // A cached session still has to sync — outside the lock, so
+                // that waiting processes are not serialized behind it.
+                Acquired::Cached {
+                    auth,
+                    crypto_keys,
+                    email,
+                    key_hash,
+                } => {
+                    let (sync, cipher_keys) =
+                        match Self::fetch_sync(http, server, &auth.access_token).await {
+                            Ok(result) => result,
+                            Err(error) if is_auth_error(&error) => {
+                                if let Err(error) = cache.invalidate() {
+                                    tracing::warn!("failed to invalidate session cache: {error:#}");
+                                }
+                                continue;
+                            }
+                            Err(error) => {
+                                return Err(error).context("failed to sync vault — cached session");
+                            }
+                        };
+                    let Some(encrypted_key) = sync.profile.key.clone() else {
+                        if let Err(error) = cache.invalidate() {
+                            tracing::warn!("failed to invalidate session cache: {error:#}");
+                        }
+                        continue;
+                    };
+                    if sync.profile.email == email && encrypted_key_hash(&encrypted_key) == key_hash
+                    {
+                        return Ok((auth, sync, cipher_keys, crypto_keys, encrypted_key, true));
+                    }
+                    // The vault key changed under us: the cached derived keys
+                    // are stale, so drop them and log in again.
+                    tracing::debug!("vault key changed — discarding the cached session");
+                    if let Err(error) = cache.invalidate() {
+                        tracing::warn!("failed to invalidate session cache: {error:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Obtain a token and the derived vault keys, reusing the shared cache
+    /// when possible and single-flighting the login across processes.
+    ///
+    /// The lock is held only around the login: the vault sync of a cached
+    /// session happens later, outside the lock.
+    #[allow(clippy::too_many_arguments)]
+    async fn obtain_auth(
+        api: &ApiClient,
+        http: &reqwest::Client,
+        cache: &SessionCache,
+        lock: &SessionLock,
+        server: &str,
+        client_id: &str,
+        client_secret: &str,
+        password: &str,
+        label: &str,
+    ) -> Result<Acquired> {
+        // Fast path: a usable cached session — no lock, no login.
+        if let Some(cached) = Self::cached_session(cache)?
+            && !cached.auth.needs_refresh(unix_timestamp()?)
+        {
+            return Ok(Acquired::Cached {
+                auth: cached.auth,
+                crypto_keys: cached.crypto_keys,
+                email: cached.email,
+                key_hash: cached.encrypted_key_hash,
+            });
+        }
+
+        // Slow path: log in under the cross-process lock. Holding the lock
+        // across the login keeps concurrent processes from exhausting the
+        // server's per-IP login budget.
+        let guard = lock.acquire().await?;
+        // Another process may have refreshed the cache while we waited.
+        if let Some(cached) = Self::cached_session(cache)? {
+            if !cached.auth.needs_refresh(unix_timestamp()?) {
+                drop(guard);
+                return Ok(Acquired::Cached {
+                    auth: cached.auth,
+                    crypto_keys: cached.crypto_keys,
+                    email: cached.email,
+                    key_hash: cached.encrypted_key_hash,
+                });
+            }
+            // The token expired. A refresh is not rate-limited by the
+            // server, so renew it here — under the lock, so that only one
+            // process refreshes the shared session.
+            if let Some(refresh_token) = cached.auth.refresh_token.clone() {
+                match api.refresh_token(&refresh_token).await {
+                    Ok(token) => {
+                        let auth = AuthState::from_token(&token, Some(refresh_token))?;
+                        if let Err(error) = cache.save(
+                            &auth,
+                            &cached.email,
+                            cached.encrypted_key_hash,
+                            &cached.crypto_keys,
+                        ) {
+                            tracing::warn!(
+                                "failed to persist session cache for account '{label}': {error:#}"
+                            );
+                        }
+                        drop(guard);
+                        return Ok(Acquired::Cached {
+                            auth,
+                            crypto_keys: cached.crypto_keys,
+                            email: cached.email,
+                            key_hash: cached.encrypted_key_hash,
+                        });
+                    }
+                    Err(error) if is_auth_error(&error) => {
+                        if let Err(error) = cache.invalidate() {
+                            tracing::warn!("failed to invalidate session cache: {error:#}");
+                        }
+                    }
+                    Err(error) => {
+                        return Err(error).context("failed to refresh vaultwarden session");
+                    }
+                }
+            }
+        }
+
+        let (auth, sync, cipher_keys, crypto_keys, encrypted_key) =
+            Self::authenticate_and_sync(api, http, server, client_id, client_secret, password)
+                .await?;
+        // Persist before releasing the lock: the next process in line reads
+        // this record instead of logging in again.
+        if let Err(error) = cache.save(
+            &auth,
+            &sync.profile.email,
+            encrypted_key_hash(&encrypted_key),
+            &crypto_keys,
+        ) {
+            tracing::warn!("failed to persist session cache for account '{label}': {error:#}");
+        }
+        drop(guard);
+        Ok(Acquired::Fresh {
+            auth,
+            sync: Box::new(sync),
+            cipher_keys,
+            crypto_keys,
+            encrypted_key,
+        })
+    }
+
+    /// Load the cached session, if there is a usable record.
+    ///
+    /// The caller decides what to do with an expired token: renew it when the
+    /// server issued a refresh token, otherwise log in again —
+    /// `client_credentials` logins carry no refresh token.
+    fn cached_session(cache: &SessionCache) -> Result<Option<CachedSessionParts>> {
+        let cached = match cache.load() {
+            Ok(Some(cached)) => cached,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                tracing::debug!("ignoring session cache: {error:#}");
+                return Ok(None);
+            }
+        };
+        Ok(Some(CachedSessionParts {
+            auth: cached.auth,
+            crypto_keys: cached.crypto_keys,
+            email: cached.email,
+            encrypted_key_hash: cached.encrypted_key_hash,
+        }))
     }
 
     async fn authenticate_and_sync(
@@ -288,8 +470,7 @@ impl VaultwardenSession {
         CryptoKeys,
         String,
     )> {
-        let token: TokenResponse = api
-            .login(client_id, client_secret)
+        let token: TokenResponse = login_with_retry(api, client_id, client_secret)
             .await
             .context("failed to authenticate (client_credentials) with vaultwarden")?;
         let auth = AuthState::from_token(&token, None)?;
@@ -720,6 +901,20 @@ impl VaultwardenSession {
             return Ok(current.access_token.clone());
         }
 
+        // Slow path: coordinate with the other processes using this account
+        // so that only one of them performs the rate-limited login.
+        let _guard = self.lock.acquire().await?;
+        // Another process may have renewed the shared session meanwhile.
+        if let Ok(Some(cached)) = self.cache.load() {
+            let now = unix_timestamp()?;
+            if !cached.auth.needs_refresh(now) {
+                tracing::debug!("reusing the session renewed by another process");
+                let access_token = cached.auth.access_token.clone();
+                *auth = Some(cached.auth);
+                return Ok(access_token);
+            }
+        }
+
         let current = auth.clone();
         let result = if let Some(refresh_token) = current
             .as_ref()
@@ -727,7 +922,7 @@ impl VaultwardenSession {
         {
             self.api.refresh_token(refresh_token).await
         } else {
-            self.api.login(&self.client_id, &self.client_secret).await
+            login_with_retry(&self.api, &self.client_id, &self.client_secret).await
         };
         match result {
             Ok(token) => {
@@ -1423,4 +1618,79 @@ impl VaultwardenSession {
         folders.retain(|f| f.id != folder_id);
         Ok(())
     }
+}
+
+/// Log in to Vaultwarden, retrying when the server rate-limits the request.
+///
+/// The server limits `/identity/connect/token` per client IP (a burst of 10
+/// requests per 60 seconds by default). Agent runtimes that start one MCP
+/// server per profile can exhaust that budget, so a rate-limited login is
+/// retried with a jittered back-off instead of failing the server start.
+async fn login_with_retry(
+    api: &ApiClient,
+    client_id: &str,
+    client_secret: &str,
+) -> Result<TokenResponse> {
+    let mut attempt = 0usize;
+    loop {
+        match api.login(client_id, client_secret).await {
+            Ok(token) => {
+                if attempt > 0 {
+                    tracing::info!("vaultwarden login succeeded after {attempt} retr(ies)");
+                }
+                return Ok(token);
+            }
+            Err(error) => {
+                let retryable = is_rate_limited(&error) || is_transient_transport_error(&error);
+                if !retryable || attempt >= LOGIN_RETRY_DELAYS.len() {
+                    return Err(error);
+                }
+                let delay = LOGIN_RETRY_DELAYS[attempt] + jitter();
+                tracing::warn!(
+                    "vaultwarden login attempt {} rejected ({}); retrying in {delay:?}",
+                    attempt + 1,
+                    error_chain_summary(&error),
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Detect a rate-limited login response.
+///
+/// `vaultwarden-cli` formats a failed request as `{prefix} failed ({status}):
+/// {body}`, and Vaultwarden answers `429 Too many login requests`.
+fn is_rate_limited(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let message = cause.to_string();
+        message.contains("(429") || message.contains("Too many login requests")
+    })
+}
+
+/// Detect a transient transport failure worth retrying.
+fn is_transient_transport_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let message = cause.to_string();
+        message.contains("Failed to send login request")
+            || message.contains("timed out")
+            || message.contains("connection reset")
+            || message.contains("connection closed")
+            || message.contains("broken pipe")
+    })
+}
+
+/// Random jitter added to every retry delay.
+fn jitter() -> Duration {
+    Duration::from_millis(rand::random_range(0..500u64))
+}
+
+/// First line of an error chain, for concise log messages.
+fn error_chain_summary(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .map(|cause| cause.to_string())
+        .collect::<Vec<_>>()
+        .join(": ")
 }

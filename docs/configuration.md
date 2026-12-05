@@ -29,7 +29,8 @@ The first file found wins; later candidates are ignored.
 | `VAULTWARDEN_PASSWORD` | Vault master password |
 | `VAULTWARDEN_ACCOUNT_NAME` | Optional label (default `default`) |
 | `VAULTWARDEN_ALLOW_HTTP` | `1` / `true` to allow `http://` (dev only) |
-| `VAULTWARDEN_SESSION_CACHE_TTL` | Session-cache lifetime in seconds (default `1800`; `0` disables persistence) |
+| `VAULTWARDEN_SESSION_CACHE_TTL` | Session-cache lifetime in seconds (default `86400`; `0` disables persistence) |
+| `VAULTWARDEN_SESSION_LOCK_TIMEOUT` | Seconds to wait for the cross-process session lock (default `30`) |
 | `VAULTWARDEN_MCP_CACHE_DIR` | Exact directory for persistent session-cache files |
 
 Env vars **override** the config file on a per-field basis, so you can keep
@@ -208,12 +209,17 @@ RUST_LOG=warn vaultwarden-mcp print-config --config ./vaultwarden-mcp.toml
 ## Session cache
 
 By default, `serve` keeps each account's short-lived access/refresh tokens and
-derived vault symmetric key in an owner-only local cache for 30 minutes. A cold
-start performs the normal OAuth login, vault sync, password KDF, and HMAC key
-verification. A warm start validates the password verifier, refreshes the access
-token when needed, syncs the vault, and reuses the derived key instead of
-repeating `/identity/connect/token` and the expensive password KDF. Vault
-contents are never cached on disk.
+derived vault symmetric key in an owner-only local cache. A cold start performs
+the normal OAuth login, vault sync, password KDF, and HMAC key verification. A
+warm start validates the password verifier, refreshes the access token when
+needed, syncs the vault, and reuses the derived key instead of repeating
+`/identity/connect/token` and the expensive password KDF. Vault contents are
+never cached on disk.
+
+The cached access token is only usable for as long as the server keeps it valid
+(2 hours by default), so the default cache lifetime is 24 hours — the token,
+not the cache, is the binding constraint. A cache entry is reused until either
+the TTL elapses or the token expires, whichever comes first.
 
 Control it with `--session-cache-ttl SECONDS` or
 `VAULTWARDEN_SESSION_CACHE_TTL`:
@@ -233,6 +239,11 @@ The cache directory is selected in this order:
 3. `$LOCALAPPDATA/vaultwarden-mcp` on Windows
 4. `~/.cache/vaultwarden-mcp`
 
+**Set `VAULTWARDEN_MCP_CACHE_DIR` explicitly when several processes share a
+machine.** The cache is keyed by server URL, client id, and account label, so
+processes with different `HOME`/`XDG_CACHE_HOME` values never see each other's
+entries — and each of them logs in on its own.
+
 On Unix, cache directories are owner-only (`0700`) and files are owner
 read/write only (`0600`). On Windows, files inherit the current user's directory
 ACLs. Each account gets a separate SHA-256-named JSON file keyed by normalized
@@ -244,6 +255,65 @@ The TTL is absolute from the last successful token save, not sliding. Expired,
 corrupt, mismatched, or insecurely permissioned records are ignored and replaced
 after a successful cold login. A recognized authentication failure (`401` or
 OAuth `invalid_grant`) removes the record; failed mutations are not replayed.
+
+## Concurrent processes and rate limits
+
+Vaultwarden limits `POST /identity/connect/token` **per client IP** — a burst of
+10 requests per 60 seconds by default (`LOGIN_RATELIMIT_MAX_BURST` /
+`LOGIN_RATELIMIT_SECONDS` on the server). A login that is rejected with
+`429 Too many login requests` is retried with a jittered back-off (1 s, 2 s,
+4 s, 8 s, 16 s) instead of failing the server start.
+
+When several server processes start at once — one per agent profile, session,
+or workspace — `vaultwarden-mcp` single-flights the login across them:
+
+- A process that finds a usable cached session logs in **not at all**.
+- Otherwise it takes an advisory lock on `<cache-dir>/<account-hash>.lock`,
+  re-checks the cache (another process may have just written one), and only
+  then logs in. The others wait for the lock and then reuse the result.
+
+The lock is an advisory `flock(2)`: the kernel releases it when the process
+exits, so a crashed server never leaves a stale lock behind. Waiting for it is
+bounded by `--session-lock-timeout SECONDS`
+(`VAULTWARDEN_SESSION_LOCK_TIMEOUT`, default `30`). Locking is not available on
+Windows; the shared-daemon mode below covers that case.
+
+Because the limiter is keyed by IP, put the Vaultwarden server behind a proxy
+only when the proxy forwards `X-Forwarded-For` correctly — otherwise every
+client shares the proxy's budget and the limit looks far tighter than it is.
+
+## Shared daemon (Streamable HTTP)
+
+One process can serve many MCP clients: `--transport http` exposes the MCP
+endpoint over HTTP instead of stdio.
+
+```bash
+vaultwarden-mcp serve --transport http --host 127.0.0.1 --port 8080
+```
+
+Point every client at `http://127.0.0.1:8080/mcp`:
+
+```json
+{
+  "mcpServers": {
+    "vaultwarden": { "url": "http://127.0.0.1:8080/mcp" }
+  }
+}
+```
+
+This is the cheapest way to avoid the login rate limit entirely: the daemon
+holds one session, syncs the vault once, and answers every client from memory.
+The HTTP transport has **no authentication** — bind it to `127.0.0.1` and do not
+expose the port.
+
+A systemd user unit is shipped in `native/systemd/vaultwarden-mcp.service`:
+
+```bash
+mise run install-service
+```
+
+It reads secrets from `~/.config/vaultwarden-mcp/daemon.env` (keep it
+`chmod 600`) and restarts the daemon on failure.
 
 ## Log level
 

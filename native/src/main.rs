@@ -75,13 +75,25 @@ enum Commands {
         #[arg(long, env = "SECRETSPEC_MANIFEST")]
         secretspec_manifest: Option<PathBuf>,
         /// Persistent session-cache lifetime in seconds (0 disables it).
+        ///
+        /// The cached access token is only usable for as long as the server
+        /// keeps it valid (2 hours by default), so the default leaves room
+        /// for the token rather than forcing a fresh login early.
         #[arg(
             long,
             env = "VAULTWARDEN_SESSION_CACHE_TTL",
-            default_value_t = 1_800,
+            default_value_t = 86_400,
             value_name = "SECONDS"
         )]
         session_cache_ttl: u64,
+        /// Seconds to wait for the cross-process session lock (0 disables it).
+        #[arg(
+            long,
+            env = "VAULTWARDEN_SESSION_LOCK_TIMEOUT",
+            default_value_t = 30,
+            value_name = "SECONDS"
+        )]
+        session_lock_timeout: u64,
     },
     /// Print the effective config (after env-var merge) and exit.
     PrintConfig {
@@ -122,6 +134,7 @@ async fn main() -> anyhow::Result<()> {
             secretspec_provider,
             secretspec_manifest,
             session_cache_ttl,
+            session_lock_timeout,
         } => {
             let account_configs = load_accounts(
                 config.as_deref(),
@@ -129,7 +142,8 @@ async fn main() -> anyhow::Result<()> {
                 secretspec_profile,
                 secretspec_manifest.as_deref(),
             )?;
-            let cache = SessionCacheOptions::from_env(Duration::from_secs(*session_cache_ttl));
+            let cache = SessionCacheOptions::from_env(Duration::from_secs(*session_cache_ttl))
+                .with_lock_timeout(Duration::from_secs(*session_lock_timeout));
             let server = VaultwardenMcpServer::with_cache(account_configs, cache).await?;
             let n = server.sessions_count().await;
             tracing::info!("Starting vaultwarden-mcp with {} account(s)", n);

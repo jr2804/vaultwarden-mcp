@@ -95,6 +95,26 @@ expiring access token, syncs current vault contents, validates the account email
 and encrypted-key fingerprint, and reuses `CryptoKeys` without repeating the
 password KDF.
 
+Vaultwarden rate-limits `POST /identity/connect/token` per client IP (a burst of
+10 requests per 60 seconds by default). Because a `client_credentials` login
+returns no refresh token, every renewal is another login — so concurrent server
+processes would otherwise spend one rate-limit token each. Two mechanisms keep
+that in check:
+
+- **Login retry** — a `429 Too many login requests` response is retried with a
+  jittered back-off (1 s, 2 s, 4 s, 8 s, 16 s) instead of failing the start.
+- **Cross-process single-flight** — the login is guarded by an advisory
+  `flock(2)` on `<cache-dir>/<account-hash>.lock`. A process that finds no
+  usable cache takes the lock, re-checks the cache (another process may have
+  written one in the meantime) and only then logs in; the others wait and reuse
+  the result. The kernel releases the lock when the process exits, so a crashed
+  server leaves no stale lock. The vault sync stays outside the lock — it is
+  authenticated rather than rate-limited, and it is the heavy part.
+
+Running one shared daemon over Streamable HTTP (`--transport http`) removes the
+contention altogether: a single process holds one session, syncs once, and
+answers every MCP client from memory.
+
 ## Security Model
 
 - **No plaintext vault contents persisted** — cipher operations decrypt

@@ -16,6 +16,7 @@ for writes.
 - `native/src/main.rs` — CLI entrypoint (`clap`): `serve` + `print-config`
 - `native/src/lib.rs` — `VaultwardenSession`, REST client, crypto, token renewal, write methods
 - `native/src/session_cache.rs` — owner-only token/derived-key cache, password verifier, TTL and auth-error invalidation
+- `native/src/session_lock.rs` — advisory `flock(2)` lock that single-flights the login across processes
 - `native/src/mcp.rs` — `ServerHandler` impl, tool list, `AccountConfig`, write-tool param structs
 - `native/src/config.rs` — TOML config loader + env-var merge via injected
   `EnvSource` (`ProcessEnv` in production, `MapEnv` in tests); resolves
@@ -28,12 +29,15 @@ for writes.
   POST/PUT/DELETE on `/api/ciphers` and `/api/folders`; exists because
   `vaultwarden-cli`'s `ApiClient` is read-only with private fields
 - `native/Cargo.toml` — deps, features (`http` default), `[dev-dependencies]` for tests
+- `native/systemd/vaultwarden-mcp.service` — user unit for the shared Streamable HTTP daemon
 - `native/tests/common/mod.rs` — shared test fixtures (key derivation + cipher encryption helpers)
 - `native/tests/crypto_roundtrip.rs` — **Tier 1**: offline crypto round-trip (no server, no Docker)
 - `native/tests/print_config.rs` — CLI output formats, env merge, and secret redaction
 - `native/tests/integration_mock.rs` — **Tier 2**: wiremock end-to-end against mock
   `/identity/connect/token`, `/api/sync`, `/api/ciphers` write endpoints, and
   persistent session-cache lifecycle (no Docker)
+- `native/tests/session_singleflight.rs` — **Tier 2**: concurrent starts share one login,
+  warm cache skips the login, rate-limited login is retried
 
 ## Local Contracts
 
@@ -45,6 +49,16 @@ for writes.
   never persist passwords, client secrets, master keys, or vault contents.
 - Session-cache contract: [docs/configuration.md](../docs/configuration.md#session-cache).
   Unix files are `0600` and directories `0700`; auth errors invalidate records.
+  The cached token outlives the cache only up to the server's token lifetime
+  (2 h by default) — the cache TTL is an upper bound, not the primary limit.
+- Login single-flight contract: Vaultwarden rate-limits `POST
+  /identity/connect/token` per client IP (burst 10 / 60 s by default) and
+  `client_credentials` returns no refresh token, so every renewal is another
+  login. All token acquisition (cold start and in-process renewal) therefore
+  runs under the advisory `flock` in `session_lock.rs`, re-checks the shared
+  cache after acquiring it, and retries a `429` with a jittered back-off.
+  The lock is never acquired re-entrantly. Locking is Unix-only; Windows uses
+  the shared-daemon mode instead.
 - `http` feature is default-on; build stdio-only with `--no-default-features`.
 - Config contract: [.agents/plans/01-config.md](../.agents/plans/01-config.md).
 - secretspec contract: `secret://NAME` references resolve at startup via the

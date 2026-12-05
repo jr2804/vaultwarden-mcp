@@ -1,0 +1,12 @@
+[tasks.serve-http]
+description = "Run the MCP server as a shared Streamable HTTP daemon (127.0.0.1:8080)"
+run = "cargo run --manifest-path native/Cargo.toml --release -- serve --transport http --host 127.0.0.1 --port 8080"
+
+[tasks.install-service]
+description = "Install the systemd user unit for the shared HTTP daemon"
+run = [
+  "mkdir -p ~/.config/systemd/user",
+  "cp native/systemd/vaultwarden-mcp.service ~/.config/systemd/user/",
+  "systemctl --user daemon-reload",
+  "systemctl --user enable --now vaultwarden-mcp.service",
+]

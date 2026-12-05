@@ -19,6 +19,9 @@ and Python scripting environment.
   The 3 pre-existing Rust lints (unused `kdf`, collapsible `if`) are fixed.
 - `mise run format` — `cargo fmt` + `ruff format` + `ruff check --select I --fix`.
 - `mise run test` — Rust Tier 1+2 + Python structural tests (all Docker-free).
+- `mise run serve-http` / `mise run install-service` — run or install the
+  shared Streamable HTTP daemon (loopback-only; see "Shared daemon" in
+  [docs/configuration.md](../../docs/configuration.md)).
 
 ## Verification
 

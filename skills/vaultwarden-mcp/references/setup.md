@@ -59,6 +59,34 @@ the project's `docs/configuration.md` for the full guide.
 
 Same shape as Claude Desktop under the `mcpServers` key.
 
+### Shared daemon (many clients, one login)
+
+Hosts that start one MCP server per profile or session — agent runtimes, IDE
+workspaces, parallel agents — can share a single daemon instead. Each such
+process would otherwise log in on its own, and Vaultwarden rate-limits logins
+per client IP (10 per 60 s by default), so a burst of starts fails with
+`429 Too many login requests`.
+
+```bash
+vaultwarden-mcp serve --transport http --host 127.0.0.1 --port 8080
+```
+
+```json
+{
+  "mcpServers": {
+    "vaultwarden": { "url": "http://127.0.0.1:8080/mcp" }
+  }
+}
+```
+
+The daemon holds one session and syncs the vault once; every client reads from
+the same in-memory vault. The HTTP transport has **no authentication** — keep it
+on `127.0.0.1`. A systemd user unit ships in `native/systemd/`.
+
+Even without a daemon, concurrent stdio servers coordinate through the shared
+session cache: the login is single-flighted, so N simultaneous starts cost one
+login instead of N.
+
 ## Built-in secretspec providers
 
 | Provider | `--secretspec-provider` | Source |

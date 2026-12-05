@@ -26,6 +26,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct SessionCacheOptions {
     directory: Option<PathBuf>,
     ttl: Duration,
+    lock_timeout: Duration,
 }
 
 impl SessionCacheOptions {
@@ -35,25 +36,11 @@ impl SessionCacheOptions {
     /// platform local-data directory, then `~/.cache`. A zero TTL disables
     /// persistence regardless of the directory.
     pub fn from_env(ttl: Duration) -> Self {
-        let directory = nonempty_env("VAULTWARDEN_MCP_CACHE_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                nonempty_env("XDG_CACHE_HOME")
-                    .map(PathBuf::from)
-                    .map(|path| path.join("vaultwarden-mcp"))
-            })
-            .or_else(|| {
-                nonempty_env("LOCALAPPDATA")
-                    .map(PathBuf::from)
-                    .map(|path| path.join("vaultwarden-mcp"))
-            })
-            .or_else(|| {
-                nonempty_env("HOME")
-                    .or_else(|| nonempty_env("USERPROFILE"))
-                    .map(PathBuf::from)
-                    .map(|path| path.join(".cache").join("vaultwarden-mcp"))
-            });
-        Self { directory, ttl }
+        Self {
+            directory: default_cache_directory(),
+            ttl,
+            lock_timeout: crate::session_lock::DEFAULT_LOCK_TIMEOUT,
+        }
     }
 
     /// Disable cache reads and writes.
@@ -61,6 +48,7 @@ impl SessionCacheOptions {
         Self {
             directory: None,
             ttl: Duration::ZERO,
+            lock_timeout: Duration::ZERO,
         }
     }
 
@@ -69,8 +57,47 @@ impl SessionCacheOptions {
         Self {
             directory: Some(directory),
             ttl,
+            lock_timeout: crate::session_lock::DEFAULT_LOCK_TIMEOUT,
         }
     }
+
+    /// Directory holding the cache files, or `None` when persistence is off.
+    pub fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
+    }
+
+    /// How long to wait for the cross-process session lock.
+    pub fn lock_timeout(&self) -> Duration {
+        self.lock_timeout
+    }
+
+    /// Override the cross-process session-lock timeout.
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
+    }
+}
+
+/// Resolve the shared cache directory from the environment.
+pub(crate) fn default_cache_directory() -> Option<PathBuf> {
+    nonempty_env("VAULTWARDEN_MCP_CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            nonempty_env("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .map(|path| path.join("vaultwarden-mcp"))
+        })
+        .or_else(|| {
+            nonempty_env("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .map(|path| path.join("vaultwarden-mcp"))
+        })
+        .or_else(|| {
+            nonempty_env("HOME")
+                .or_else(|| nonempty_env("USERPROFILE"))
+                .map(PathBuf::from)
+                .map(|path| path.join(".cache").join("vaultwarden-mcp"))
+        })
 }
 
 fn nonempty_env(name: &str) -> Option<OsString> {
@@ -164,7 +191,7 @@ impl SessionCache {
         } else {
             options
                 .directory
-                .map(|directory| directory.join(format!("{}.json", cache_filename(&identity))))
+                .map(|directory| directory.join(format!("{}.json", account_hash(&identity))))
         };
         Self {
             path,
@@ -172,6 +199,12 @@ impl SessionCache {
             identity,
             password_verifier,
         }
+    }
+
+    /// Stable per-account identifier shared by the cache file and the
+    /// cross-process lock file.
+    pub(crate) fn account_hash(&self) -> String {
+        account_hash(&self.identity)
     }
 
     pub(crate) fn load(&self) -> Result<Option<CachedSession>> {
@@ -309,7 +342,7 @@ fn update_identity(mac: &mut Hmac<Sha256>, identity: &CacheIdentity) {
     }
 }
 
-fn cache_filename(identity: &CacheIdentity) -> String {
+fn account_hash(identity: &CacheIdentity) -> String {
     let mut hash = Sha256::new();
     hash.update(b"vaultwarden-mcp session-cache account v1\0");
     for part in [
@@ -418,10 +451,10 @@ mod tests {
             client_id: "client".into(),
             label: "work".into(),
         };
-        assert_eq!(cache_filename(&identity), cache_filename(&identity));
+        assert_eq!(account_hash(&identity), account_hash(&identity));
         let mut other = identity.clone();
         other.label = "personal".into();
-        assert_ne!(cache_filename(&identity), cache_filename(&other));
+        assert_ne!(account_hash(&identity), account_hash(&other));
     }
 
     #[test]
