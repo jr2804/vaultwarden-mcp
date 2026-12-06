@@ -4,10 +4,10 @@
 
 Rust MCP server — the production codebase. Exposes **read tools**
 (`search`, `get_cipher`, `sync`, `list_accounts`), **write tools**
-(`create_cipher`, `edit_cipher`, `soft_delete_cipher`, `delete_cipher`,
-`restore_cipher`), and **folder tools** (`list_folders`, `get_folder_id`,
-`create_folder`, `edit_folder`, `delete_folder`) over MCP v3.0 (2026-07-28)
-via `rmcp`, with
+(`create_cipher`, `edit_cipher`, `move_cipher`, `soft_delete_cipher`,
+`delete_cipher`, `restore_cipher`), and **folder tools** (`list_folders`,
+`list_folder_content`, `get_folder_id`, `create_folder`, `edit_folder`,
+`delete_folder`) over MCP v3.0 (2026-07-28) via `rmcp`, with
 `vaultwarden-cli` for read/crypto-key derivation and a local encrypt path
 for writes.
 
@@ -79,7 +79,21 @@ for writes.
   `edit_cipher` folder is three-state: omit = keep, `"name"` = move, `null` = move
   to No Folder. Folder list is cached in-session and spliced on writes.
   `delete_folder` relies on server behavior (entries move to No Folder); password
-  entries must be deleted explicitly.
+  entries must be deleted explicitly. Folders are flat, so a folder filter is
+  always the whole folder; `NO_FOLDER` (`"No Folder"`) is the sentinel for
+  unfiled entries in `search`, `list_folder_content`, and `move_cipher`.
+- Multi-account contract: fan-out results carry the source `account`; an unknown
+  `account` or `folder` is an error listing the available ones; a cipher that
+  lives in another account produces a hint naming it. Startup is fail-soft — a
+  failed account is listed (`status: failed` + error) and retried on the next
+  call naming it, and a fan-out response appends a warning block when an account
+  was not searched. Only an all-failed startup aborts.
+- Concurrency contract: the session list is a `RwLock` that tool calls only read
+  (write guard only for account recovery); each session's `write_lock` serializes
+  state-changing calls and reads never take it.
+- `search` / `list_folder_content` are metadata-only: their projections drop
+  password, notes, TOTP, custom fields, and SSH material (`password` stays
+  present as `null` in search); only `get_cipher` returns secrets.
 - Per-cipher-key contract: raw `/api/sync` JSON is parsed once to capture
   `cipher.key` (upstream `Cipher` has no `key` field). A cipher with a key is
   decrypted with the unwrapped 64-byte item key; a cipher without one uses the

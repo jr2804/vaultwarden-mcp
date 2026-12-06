@@ -206,6 +206,29 @@ log level:
 RUST_LOG=warn vaultwarden-mcp print-config --config ./vaultwarden-mcp.toml
 ```
 
+## Multiple accounts at runtime
+
+With more than one account configured, read tools fan out across every account
+and every result says which vault it came from:
+
+- `search` hits carry `account` (plus `folder` / `folder_id`), so a follow-up
+  `get_cipher` targets the right vault instead of guessing.
+- `get_cipher` echoes `account`. Asking for a cipher that lives in a different
+  account fails with `cipher '…' not found in account 'agent'; found in account
+  'personal' — retry with that account`.
+- An `account` label that does not exist is an error listing the available
+  labels — never a silently empty result.
+- `list_accounts` reports `"status": "ok" | "failed"` (with `"error"` for a
+  failed one), so a broken account is visible instead of looking like missing
+  entries.
+
+Startup is **fail-soft**: an account that cannot log in does not take the
+server down. It is logged, listed as `failed`, and retried on the next tool
+call that names it; only when *every* account fails does startup abort. A
+fan-out call that could not search a failed account appends a warning block
+naming it, so an incomplete result is never mistaken for "the entry does not
+exist".
+
 ## Session cache
 
 By default, `serve` keeps each account's short-lived access/refresh tokens and

@@ -6,18 +6,18 @@ description: Use when the user wants to access, look up, create, edit, or manage
 # Using vaultwarden-mcp
 
 `vaultwarden-mcp` exposes a Vaultwarden (Bitwarden-compatible) vault to AI
-agents as fourteen MCP tools. You don't run the binary — the MCP host does. Your
+agents as sixteen MCP tools. You don't run the binary — the MCP host does. Your
 job is to call the tools with the right arguments. This file is the lean
 overview; details live in `references/` and are read on demand.
 
-## The fourteen tools
+## The sixteen tools
 
 **Read** (safe, idempotent):
 
 | Tool | Purpose | `account` |
 |------|---------|-----------|
-| `list_accounts` | list connected vault identities | — |
-| `search` | find entries by name/username/URI (metadata only — no password) | optional |
+| `list_accounts` | list connected vault identities (each with `status`) | — |
+| `search` | find entries by name/username/URI/id; optional `folder` filter | optional |
 | `get_cipher` | fetch one entry by id (full, including password) | required |
 | `sync` | re-pull the vault from the server (refresh cache) | optional |
 
@@ -36,25 +36,44 @@ overview; details live in `references/` and are read on demand.
 | Tool | Purpose | `account` |
 |------|---------|-----------|
 | `list_folders` | list folder names in a vault | optional |
+| `list_folder_content` | list the entries inside one folder (`folder: null` = unfiled) | optional |
 | `get_folder_id` | resolve a folder name to its id | required |
 | `create_folder` | create a folder | required |
 | `edit_folder` | rename a folder | required |
 | `delete_folder` | delete a folder (entries move to No Folder) | required |
+| `move_cipher` | move an entry into a folder, or to No Folder | required |
 
-## The two rules that trip up agents
+## The three rules that trip up agents
 
 1. **`account` is optional for reads, required for writes.** A write must
    target one vault. If you don't know the label, search first (reads accept no
    account) and read the `account` from the result — or call `list_accounts`.
 2. **`search` returns `password: null` by design.** Use `get_cipher` for the
    secret. The split keeps casual queries from dumping plaintext into context.
+3. **Every result names the vault it came from.** Trust that `account` for the
+   follow-up call — asking for a cipher in the wrong account fails with a hint
+   naming the right one. If a response carries a `WARNING: incomplete results`
+   block, an account was unavailable and was *not* searched: retry naming it, or
+   check `list_accounts` for its `status`.
 
 ## The standard lookup flow
 
 ```text
-search { query: "github" }          → [ { id, name, username, uri, password: null } ]
-get_cipher { cipher_id, account }   → { ..., password, totp, notes, fields }
+search { query: "github" }          → [ { account, id, name, username, uri, password: null, folder } ]
+get_cipher { cipher_id, account }   → { account, ..., password, totp, notes, fields }
 ```
+
+## Organizing entries into folders
+
+```text
+list_folders { }                                  → [ { account, id, name } ]
+list_folder_content { folder: "Work" }            → [ { account, id, name, username, uri, folder } ]
+search { query: "invoice", folder: "Work" }       → same shape as search, scoped to that folder
+move_cipher { account, cipher_id, folder: "Work" } → moves it (folder: null → No Folder)
+```
+
+Folders are flat — Vaultwarden has no nesting, so a folder filter is always the
+whole folder. An unknown folder name is an error that lists the known ones.
 
 ## edit_cipher — the overlay rule (one-line summary)
 

@@ -40,6 +40,21 @@ const LOGIN_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(16),
 ];
 
+/// Sentinel folder name matching entries that are in no folder. Bitwarden
+/// folders are flat, so this is the only pseudo-folder.
+pub const NO_FOLDER: &str = "No Folder";
+
+/// Build an "unknown folder" error that names the folders the session knows
+/// about, so an agent can self-correct instead of guessing.
+fn folder_not_found_error(folders: &[FolderEntry], name: &str) -> anyhow::Error {
+    let mut known: Vec<&str> = folders.iter().map(|f| f.name.as_str()).collect();
+    known.push(NO_FOLDER);
+    anyhow::anyhow!(
+        "folder '{name}' not found (available: {})",
+        known.join(", ")
+    )
+}
+
 /// A connected vaultwarden session with decrypted cipher access.
 pub struct VaultwardenSession {
     api: Arc<ApiClient>,
@@ -55,6 +70,9 @@ pub struct VaultwardenSession {
     crypto_keys: CryptoKeys,
     ciphers: tokio::sync::RwLock<Vec<CipherEntry>>,
     folders: tokio::sync::RwLock<Vec<FolderEntry>>,
+    /// Serializes state-changing calls per account (write tools hold it for
+    /// the whole call); read tools never take it.
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 /// A session restored from the shared on-disk cache.
@@ -240,6 +258,7 @@ impl VaultwardenSession {
             crypto_keys,
             ciphers: tokio::sync::RwLock::new(entries),
             folders: tokio::sync::RwLock::new(folder_entries),
+            write_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -977,26 +996,73 @@ impl VaultwardenSession {
     /// (case-insensitive). Undecryptable entries are matched by id so a
     /// per-cipher key failure does not make the item invisible.
     pub async fn search(&self, query: &str) -> Result<Vec<CipherEntry>> {
-        let lower = query.to_lowercase();
+        self.search_filtered(Some(query), None).await
+    }
+
+    /// Search with an optional folder filter. `folder` semantics:
+    /// `None` = all folders, `Some(NO_FOLDER)` = entries in no folder,
+    /// `Some(name)` = exact folder name (error if the folder is unknown).
+    /// `query` may be `None` to list every entry in the filtered scope.
+    pub async fn search_filtered(
+        &self,
+        query: Option<&str>,
+        folder: Option<&str>,
+    ) -> Result<Vec<CipherEntry>> {
+        // Resolve the folder name to an id while holding the read guard, so a
+        // concurrent sync cannot produce a spurious "not found".
+        let folder_filter = match folder {
+            None => None,
+            Some(NO_FOLDER) => Some(None),
+            Some(name) => {
+                let folders = self.folders.read().await;
+                let id = folders
+                    .iter()
+                    .find(|f| f.name == name)
+                    .map(|f| f.id.clone())
+                    .ok_or_else(|| folder_not_found_error(&folders, name))?;
+                Some(Some(id))
+            }
+        };
+
+        let lower = query.map(str::to_lowercase);
         let ciphers = self.ciphers.read().await;
         Ok(ciphers
             .iter()
             .filter(|c| {
-                c.id.to_lowercase().contains(&lower)
-                    || c.name.to_lowercase().contains(&lower)
-                    || c.uri
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&lower)
-                    || c.username
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&lower)
+                let query_match = lower.as_ref().is_none_or(|lower| {
+                    c.id.to_lowercase().contains(lower)
+                        || c.name.to_lowercase().contains(lower)
+                        || c.uri
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(lower)
+                        || c.username
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(lower)
+                });
+                let folder_match = match &folder_filter {
+                    None => true,
+                    Some(None) => c.folder_id.is_none(),
+                    Some(Some(id)) => c.folder_id.as_deref() == Some(id.as_str()),
+                };
+                query_match && folder_match
             })
             .cloned()
             .collect())
+    }
+
+    /// Entries filed in `folder` (folder name or the `"No Folder"` sentinel),
+    /// or every entry when `folder` is `None`.
+    pub async fn list_folder_content(&self, folder: Option<&str>) -> Result<Vec<CipherEntry>> {
+        self.search_filtered(None, folder).await
+    }
+
+    /// Whether a cipher id exists in the in-memory cache (no network I/O).
+    pub async fn has_cipher(&self, id: &str) -> bool {
+        self.ciphers.read().await.iter().any(|c| c.id == id)
     }
 
     /// Get a specific cipher by ID
@@ -1014,7 +1080,9 @@ impl VaultwardenSession {
         }
     }
 
-    /// Synchronize the vault and return a summary with decrypted ciphers
+    /// Synchronize the vault and return a summary with decrypted ciphers.
+    /// Both the cipher cache and the folder cache are replaced, so new,
+    /// renamed, and deleted folders become visible without a restart.
     pub async fn sync(&self) -> Result<SyncSummary> {
         let http = self.http.clone();
         let (sync_resp, cipher_keys) = self
@@ -1023,9 +1091,15 @@ impl VaultwardenSession {
             })
             .await
             .context("failed to sync vault")?;
-        let entries =
-            Self::decrypt_ciphers_with_keys(&sync_resp.ciphers, &self.crypto_keys, &cipher_keys);
+        let folder_entries = Self::decrypt_folders(&sync_resp.folders, &self.crypto_keys);
+        let entries = Self::decrypt_ciphers_with_folders(
+            &sync_resp.ciphers,
+            &self.crypto_keys,
+            &folder_entries,
+            &cipher_keys,
+        );
         let cipher_count = entries.len();
+        *self.folders.write().await = folder_entries;
         *self.ciphers.write().await = entries;
         Ok(SyncSummary {
             email: sync_resp.profile.email,
@@ -1314,6 +1388,7 @@ impl VaultwardenSession {
 
     /// Create a new cipher. Returns the created entry.
     pub async fn create_cipher(&self, input: CipherInput) -> Result<CipherEntry> {
+        let _write_guard = self.write_lock.lock().await;
         let client = self.write_client()?;
         // Bitwarden wraps a fresh per-cipher key with the account key and
         // encrypts the item fields with that item key.
@@ -1342,12 +1417,37 @@ impl VaultwardenSession {
     /// Edit an existing cipher. `None` on every field means "unchanged"; the
     /// `Option<Option<T>>` shape lets a caller explicitly clear a field by
     /// passing `Some(None)`.
+    pub async fn edit_cipher(&self, cipher_id: &str, edit: CipherEdit) -> Result<CipherEntry> {
+        let _write_guard = self.write_lock.lock().await;
+        self.edit_cipher_inner(cipher_id, edit).await
+    }
+
+    /// Move a cipher into a folder (`Some(name)`, created if needed) or out
+    /// of every folder (`None` = "No Folder"). Reuses the edit path.
+    pub async fn move_cipher(
+        &self,
+        cipher_id: &str,
+        folder: Option<String>,
+    ) -> Result<CipherEntry> {
+        let _write_guard = self.write_lock.lock().await;
+        self.edit_cipher_inner(
+            cipher_id,
+            CipherEdit {
+                folder: Some(folder),
+                ..CipherEdit::default()
+            },
+        )
+        .await
+    }
+
+    /// Edit implementation shared by `edit_cipher` and `move_cipher`.
+    /// Callers must hold `write_lock`.
     ///
     /// PUT is a full replace, so we fetch the raw (encrypted) cipher JSON from
     /// the server and overlay only the edited fields. Type-specific data
     /// (card, identity, ssh, secure-note) passes through verbatim, which makes
     /// editing work for every cipher type — not just login/note.
-    pub async fn edit_cipher(&self, cipher_id: &str, edit: CipherEdit) -> Result<CipherEntry> {
+    async fn edit_cipher_inner(&self, cipher_id: &str, edit: CipherEdit) -> Result<CipherEntry> {
         let client = self.write_client()?;
         let read_client = client.clone();
 
@@ -1399,7 +1499,12 @@ impl VaultwardenSession {
 
         //    Folder: Some(Some(name)) = move (auto-create), Some(None) = clear,
         //    None = keep. folderId is plaintext on the wire (not encrypted).
+        //    The "No Folder" sentinel normalizes to "clear" so the name is
+        //    never treated as a literal folder to create.
         match &edit.folder {
+            Some(Some(name)) if name == NO_FOLDER => {
+                body["folderId"] = serde_json::Value::Null;
+            }
             Some(Some(name)) => {
                 let fid = self.ensure_folder_id(name).await?;
                 body["folderId"] = serde_json::Value::String(fid);
@@ -1464,6 +1569,7 @@ impl VaultwardenSession {
 
     /// Soft-delete a cipher (reversible via [`Self::restore_cipher`]).
     pub async fn soft_delete_cipher(&self, cipher_id: &str) -> Result<CipherEntry> {
+        let _write_guard = self.write_lock.lock().await;
         let client = self.write_client()?;
         // The /delete endpoint expects the current cipher body (type + name).
         let current = self.get_cipher(cipher_id).await?;
@@ -1491,6 +1597,7 @@ impl VaultwardenSession {
 
     /// Restore a soft-deleted cipher.
     pub async fn restore_cipher(&self, cipher_id: &str) -> Result<CipherEntry> {
+        let _write_guard = self.write_lock.lock().await;
         let client = self.write_client()?;
         let current = self.get_cipher(cipher_id).await.ok();
         let body = match current {
@@ -1518,6 +1625,7 @@ impl VaultwardenSession {
 
     /// Hard-delete a cipher (permanent). Returns `Ok(())`.
     pub async fn delete_cipher(&self, cipher_id: &str) -> Result<()> {
+        let _write_guard = self.write_lock.lock().await;
         let client = self.write_client()?;
         self.authenticated(|access_token| async move {
             crate::api_write::delete_cipher(&client, &self.server_url, &access_token, cipher_id)
@@ -1532,6 +1640,7 @@ impl VaultwardenSession {
 
     /// Create a new folder. Returns the decrypted `FolderEntry`.
     pub async fn create_folder(&self, name: &str) -> Result<FolderEntry> {
+        let _write_guard = self.write_lock.lock().await;
         let enc_name = self.encrypt_str(name)?;
         let client = self.write_client()?;
         let body = serde_json::json!({ "name": enc_name });
@@ -1561,6 +1670,7 @@ impl VaultwardenSession {
     /// Rename a folder. `name` is the current name (resolved to id). Returns
     /// the updated `FolderEntry`.
     pub async fn edit_folder(&self, name: &str, new_name: &str) -> Result<FolderEntry> {
+        let _write_guard = self.write_lock.lock().await;
         let folder_id = self
             .folder_id_for_name(name)
             .ok_or_else(|| anyhow::anyhow!("folder not found: {}", name))?;
@@ -1598,6 +1708,7 @@ impl VaultwardenSession {
     /// Delete a folder by name. The server moves its entries to "No Folder".
     /// Entries are never auto-deleted.
     pub async fn delete_folder(&self, name: &str) -> Result<()> {
+        let _write_guard = self.write_lock.lock().await;
         let folder_id = self
             .folder_id_for_name(name)
             .ok_or_else(|| anyhow::anyhow!("folder not found: {}", name))?;
