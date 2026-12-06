@@ -24,15 +24,16 @@ label, call `list_accounts`.
 ## The standard lookup flow: search → get_cipher
 
 `search` is cheap and returns metadata for many entries (id, name, username,
-uri) but **not the password**. Once you have the id, call `get_cipher` for the
-full entry including password, TOTP, notes, and fields.
+uri, folder, and the `account` the entry came from) but **not the password**.
+Once you have the id, call `get_cipher` for the full entry including password,
+TOTP, notes, and fields.
 
 The split is deliberate — a casual "what logins do I have for github?" should
 not dump plaintext secrets into context.
 
 ```text
-search { query: "github" }          → [ { id, name, username, uri, password: null, ... } ]
-get_cipher { cipher_id, account }   → { ..., password, totp, notes, fields }
+search { query: "github" }          → [ { account, id, name, username, uri, folder, password: null } ]
+get_cipher { cipher_id, account }   → { account, ..., password, totp, notes, fields }
 ```
 
 ## create_cipher — login vs. note
@@ -145,6 +146,9 @@ almost never need it. Key behaviors:
 
 - `list_folders` returns the folder names in a vault (no `account` fans across
   all accounts).
+- `list_folder_content { folder }` lists what is inside one folder as metadata
+  only; `folder: null` (or `"No Folder"`) lists the unfiled entries. `search`
+  takes the same `folder` filter.
 - `create_cipher` / `edit_cipher` accept an optional `folder` **name**. If the
   folder doesn't exist, it is **auto-created** on the server, so you can store
   a new entry into a folder that doesn't exist yet in one call.
@@ -152,6 +156,9 @@ almost never need it. Key behaviors:
   - omit → keep the current folder
   - `"Work"` → move to that folder (auto-creates it if missing)
   - `null` → move to **No Folder**
+- `move_cipher { account, cipher_id, folder }` moves an existing entry —
+  `folder: null` / `"No Folder"` takes it out of every folder, a missing name is
+  created. Prefer it over `edit_cipher` when only the folder changes.
 - `delete_folder` removes the folder; the server moves its entries to **No
   Folder** (password entries are **not** deleted).
 

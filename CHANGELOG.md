@@ -4,6 +4,40 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Folder organization: `list_folder_content` lists the entries inside a folder
+  (or the unfiled ones), `search` takes an optional `folder` filter, and
+  `move_cipher` moves an entry into a folder — or to "No Folder" — creating a
+  missing folder on the fly.
+- Multi-account attribution: every `search` hit and every `get_cipher` result
+  carries the `account` it came from, and asking for a cipher that lives in
+  another account fails with a hint naming that account instead of a bare
+  "not found".
+- `list_accounts` reports `status` (`ok` / `failed`) plus the error for a failed
+  account; a failed account is retried automatically on the next tool call that
+  names it.
+
+### Changed
+
+- Startup is fail-soft: an account that cannot log in no longer takes the whole
+  server down — only an all-failed startup aborts. A fan-out result that could
+  not search an unavailable account carries a `WARNING: incomplete results`
+  block, so a partial result is never mistaken for a missing entry.
+- An unknown `account` or `folder` is now an error listing the available ones
+  instead of a silently empty result.
+- Tool calls no longer serialize on one global lock: reads and cross-account
+  calls run concurrently, while writes to one account stay ordered.
+- `sync` also refreshes folders, so a folder created elsewhere becomes usable by
+  `search` and `list_folder_content` without a restart.
+
+### Fixed
+
+- `search` results are metadata-only again: the password, notes, TOTP seed,
+  custom fields, and SSH key material are no longer returned by `search` — only
+  `get_cipher` returns them. `search` previously serialized the whole entry,
+  contradicting its documented `password: null`.
+
 ## 2026.12.0 (2026-12-05)
 
 ### Added

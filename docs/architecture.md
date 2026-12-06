@@ -64,8 +64,8 @@ operations.
 3. **Client connects** → Rust binary via stdio (subprocess) or HTTP
 4. **`initialize` handshake** → Server advertises tools:
    - **Read**: `search`, `get_cipher`, `sync`, `list_accounts`
-   - **Write**: `create_cipher`, `edit_cipher`, `soft_delete_cipher`, `delete_cipher`, `restore_cipher`
-   - **Folders**: `list_folders`, `get_folder_id`, `create_folder`, `edit_folder`, `delete_folder`
+   - **Write**: `create_cipher`, `edit_cipher`, `move_cipher`, `soft_delete_cipher`, `delete_cipher`, `restore_cipher`
+   - **Folders**: `list_folders`, `list_folder_content`, `get_folder_id`, `create_folder`, `edit_folder`, `delete_folder`
 5. **Read tool call** → decrypts in-memory from the cached sync; `get_cipher`
    and `search` never re-hit the server. A cipher whose key cannot be
    unwrapped keeps its id in `search` results with a `decryption_error`;
@@ -114,6 +114,24 @@ that in check:
 Running one shared daemon over Streamable HTTP (`--transport http`) removes the
 contention altogether: a single process holds one session, syncs once, and
 answers every MCP client from memory.
+
+## Concurrency and multi-account safety
+
+- **No global call lock.** The session list sits behind a `tokio::sync::RwLock`
+  that tool calls only read; the write guard is taken when a failed account
+  recovers. A slow `sync` no longer blocks unrelated calls, so a client timeout
+  on one tool cannot surface as a vague error on another.
+- **Per-account write serialization.** Each `VaultwardenSession` owns a write
+  mutex that the state-changing tools (`create_cipher`, `edit_cipher`,
+  `move_cipher`, soft/hard delete, restore, folder create/edit/delete) hold for
+  the whole call. Writes to one vault stay ordered; reads never take it.
+- **Attribution.** Fan-out results carry the source `account`, and a cipher that
+  lives in another account produces a "found in account '…'" hint instead of a
+  bare "not found".
+- **Fail-soft startup.** An account that cannot initialize is recorded with its
+  error and retried lazily on the next call that names it; only an all-failed
+  startup aborts. A fan-out response appends a warning block when an account
+  was unavailable, so a partial result is never read as a missing entry.
 
 ## Security Model
 

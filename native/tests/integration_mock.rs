@@ -9,10 +9,11 @@
 
 mod common;
 
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use vaultwarden_mcp::VaultwardenSession;
+use vaultwarden_mcp::mcp::{AccountConfig, VaultwardenMcpServer};
 
 use common::{
     TEST_EMAIL, TEST_KDF_ITERATIONS, TEST_PASSWORD, card_cipher_json, derive_test_keys,
@@ -1561,4 +1562,760 @@ async fn session_cache_isolates_accounts_with_the_same_client_id() {
     }
 
     assert_eq!(cache_json_files(directory.path()).len(), 2);
+}
+
+// --- Folder organization (plan 04 additions, m02061) ---
+
+fn cipher_in_folder(
+    keys: &vaultwarden_cli::crypto::CryptoKeys,
+    id: &str,
+    name: &str,
+    folder_id: &str,
+) -> serde_json::Value {
+    let mut cipher = login(keys, id, name, "u", "p", "https://m.test");
+    cipher["folderId"] = serde_json::Value::String(folder_id.into());
+    cipher
+}
+
+#[tokio::test]
+async fn folder_names_are_decrypted_in_search_results() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+
+    let folder = folder_response(&keys, "f-work", "Work");
+    let cipher = cipher_in_folder(&keys, "c-1", "GitHub", "f-work");
+    mount_sync_with_folders(&mock, &protected_key, vec![cipher], vec![folder]).await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let results = session.search("GitHub").await.expect("search");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].folder.as_deref(), Some("Work"));
+    assert_eq!(results[0].folder_id.as_deref(), Some("f-work"));
+}
+
+#[tokio::test]
+async fn search_folder_filter_supports_the_no_folder_sentinel() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+
+    let folder = folder_response(&keys, "f-work", "Work");
+    let filed = cipher_in_folder(&keys, "c-filed", "WorkDoc", "f-work");
+    let loose = login(&keys, "c-loose", "LooseDoc", "u", "p", "https://m.test");
+    mount_sync_with_folders(&mock, &protected_key, vec![filed, loose], vec![folder]).await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let in_folder = session
+        .search_filtered(Some("Doc"), Some("Work"))
+        .await
+        .expect("filtered search");
+    assert_eq!(
+        in_folder.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["c-filed"]
+    );
+
+    let without_folder = session
+        .search_filtered(Some("Doc"), Some("No Folder"))
+        .await
+        .expect("sentinel search");
+    assert_eq!(
+        without_folder
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        ["c-loose"]
+    );
+
+    let everything_loose = session
+        .search_filtered(None, Some("No Folder"))
+        .await
+        .expect("sentinel search without query");
+    assert_eq!(everything_loose.len(), 1);
+
+    let error = session
+        .search_filtered(Some("Doc"), Some("Missing"))
+        .await
+        .expect_err("unknown folder must fail");
+    assert!(error.to_string().contains("Work"));
+}
+
+#[tokio::test]
+async fn list_folder_content_lists_the_folders_entries() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+
+    let folder = folder_response(&keys, "f-work", "Work");
+    let mut filed = cipher_in_folder(&keys, "c-1", "GitHub", "f-work");
+    filed["login"]["username"] = serde_json::Value::String(
+        vaultwarden_mcp::crypto::encrypt_string(
+            "octocat",
+            keys.enc_key_bytes(),
+            keys.mac_key_bytes(),
+        )
+        .expect("encrypt username"),
+    );
+    mount_sync_with_folders(&mock, &protected_key, vec![filed], vec![folder]).await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let entries = session
+        .list_folder_content(Some("Work"))
+        .await
+        .expect("folder content");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, "c-1");
+    assert_eq!(entries[0].username.as_deref(), Some("octocat"));
+}
+
+#[tokio::test]
+async fn move_cipher_moves_to_an_existing_folder_and_updates_the_cache() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+
+    let work = folder_response(&keys, "f-work", "Work");
+    let archive = folder_response(&keys, "f-arch", "Archive");
+    let cipher = login(&keys, "c-1", "GitHub", "u", "p", "https://m.test");
+    mount_sync_with_folders(
+        &mock,
+        &protected_key,
+        vec![cipher.clone()],
+        vec![work, archive],
+    )
+    .await;
+    // move_cipher fetches the raw cipher before the PUT.
+    mount_get_cipher(&mock, cipher).await;
+
+    let mut moved = login_response(&keys, "c-1", "GitHub", "u", "p", "https://m.test");
+    moved["folderId"] = serde_json::Value::String("f-arch".into());
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/c-1"))
+        .and(header("authorization", "Bearer test-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(moved))
+        .mount(&mock)
+        .await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let entry = session
+        .move_cipher("c-1", Some("Archive".into()))
+        .await
+        .expect("move");
+    assert_eq!(entry.folder.as_deref(), Some("Archive"));
+    assert_eq!(entry.folder_id.as_deref(), Some("f-arch"));
+
+    // The in-memory cache must reflect the move for later reads.
+    let cached = session.get_cipher("c-1").await.expect("cached entry");
+    assert_eq!(cached.folder.as_deref(), Some("Archive"));
+}
+
+#[tokio::test]
+async fn move_cipher_creates_a_missing_folder_on_the_fly() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+
+    let cipher = login(&keys, "c-1", "GitHub", "u", "p", "https://m.test");
+    mount_sync(&mock, &protected_key, vec![cipher.clone()]).await;
+    // move_cipher fetches the raw cipher before the PUT.
+    mount_get_cipher(&mock, cipher).await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/folders"))
+        .and(header("authorization", "Bearer test-access-token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(folder_response(&keys, "f-new", "Archive")),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let mut moved = login_response(&keys, "c-1", "GitHub", "u", "p", "https://m.test");
+    moved["folderId"] = serde_json::Value::String("f-new".into());
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/c-1"))
+        .and(header("authorization", "Bearer test-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(moved))
+        .mount(&mock)
+        .await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let entry = session
+        .move_cipher("c-1", Some("Archive".into()))
+        .await
+        .expect("move with folder creation");
+    assert_eq!(entry.folder.as_deref(), Some("Archive"));
+    assert_eq!(entry.folder_id.as_deref(), Some("f-new"));
+    mock.verify().await;
+}
+
+#[tokio::test]
+async fn move_cipher_to_no_folder_clears_the_folder() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+
+    let work = folder_response(&keys, "f-work", "Work");
+    let cipher = cipher_in_folder(&keys, "c-1", "GitHub", "f-work");
+    mount_sync_with_folders(&mock, &protected_key, vec![cipher.clone()], vec![work]).await;
+    // move_cipher fetches the raw cipher before the PUT.
+    mount_get_cipher(&mock, cipher).await;
+
+    let mut cleared = login_response(&keys, "c-1", "GitHub", "u", "p", "https://m.test");
+    cleared["folderId"] = serde_json::Value::Null;
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/c-1"))
+        .and(header("authorization", "Bearer test-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cleared))
+        .mount(&mock)
+        .await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+
+    let entry = session.move_cipher("c-1", None).await.expect("clear move");
+    assert_eq!(entry.folder, None);
+    assert_eq!(entry.folder_id, None);
+
+    // The "No Folder" sentinel behaves identically.
+    let via_sentinel = session
+        .move_cipher("c-1", Some("No Folder".into()))
+        .await
+        .expect("sentinel move");
+    assert_eq!(via_sentinel.folder, None);
+}
+
+// --- MCP-level dispatch (plan 04 mechanisms A/B/C) ---
+
+fn account(label: &str, server: &str, client_id: &str) -> AccountConfig {
+    AccountConfig {
+        label: label.into(),
+        server: server.into(),
+        client_id: client_id.into(),
+        client_secret: "csec".into(),
+        password: TEST_PASSWORD.into(),
+        allow_http: true,
+    }
+}
+
+fn response_text(response: rmcp::model::CallToolResponse) -> String {
+    match response {
+        rmcp::model::CallToolResponse::Complete(result) => match result.content.first() {
+            Some(content) => content
+                .as_text()
+                .map(|text| text.text.clone())
+                .unwrap_or_default(),
+            None => String::new(),
+        },
+        _ => panic!("expected a completed tool call"),
+    }
+}
+
+#[tokio::test]
+async fn search_attributes_accounts_and_get_cipher_hints_the_right_one() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+
+    // Two accounts share one server but receive distinct access tokens, so
+    // their sync responses (and vault contents) can differ.
+    for (client_id, token) in [("cid-a", "token-a"), ("cid-b", "token-b")] {
+        Mock::given(method("POST"))
+            .and(path("/identity/connect/token"))
+            .and(body_string_contains(client_id))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": token,
+                "expires_in": 3600,
+                "token_type": "Bearer",
+                "refresh_token": "test-refresh",
+                "scope": "api",
+                "Key": protected_key,
+                "PrivateKey": "2.dummy",
+                "Kdf": 0,
+                "KdfIterations": TEST_KDF_ITERATIONS,
+            })))
+            .mount(&mock)
+            .await;
+    }
+
+    let shared = login(&keys, "a-1", "Shared", "u", "p", "https://m.test");
+    let only_b = login(&keys, "b-1", "OnlyB", "u", "p", "https://m.test");
+
+    let body_for = |ciphers: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "Profile": {
+                "Id": "user-1",
+                "Email": TEST_EMAIL,
+                "Name": "Test User",
+                "Key": protected_key,
+                "PrivateKey": "2.dummy",
+                "Organizations": [],
+            },
+            "Folders": [],
+            "Collections": [],
+            "Ciphers": ciphers,
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("authorization", "Bearer token-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body_for(vec![shared])))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("authorization", "Bearer token-b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body_for(vec![only_b.clone()])))
+        .mount(&mock)
+        .await;
+
+    let server = VaultwardenMcpServer::with_cache(
+        vec![
+            account("Personal", &mock.uri(), "cid-a"),
+            account("Work", &mock.uri(), "cid-b"),
+        ],
+        vaultwarden_mcp::session_cache::SessionCacheOptions::disabled(),
+    )
+    .await
+    .expect("fail-soft startup");
+
+    // Search attributes every hit with its source account.
+    let response = server
+        .dispatch_tool("search", serde_json::json!({"query": "OnlyB"}))
+        .await
+        .expect("dispatch search");
+    let text = response_text(response);
+    let results: Vec<serde_json::Value> = serde_json::from_str(&text).expect("json array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["account"], "Work");
+
+    // A wrong-account read is a directed error, not a dead end.
+    let error = server
+        .dispatch_tool(
+            "get_cipher",
+            serde_json::json!({"cipher_id": "b-1", "account": "Personal"}),
+        )
+        .await
+        .expect_err("cipher lives in the other account");
+    let message = error.to_string();
+    assert!(message.contains("found in account 'Work'"), "{message}");
+}
+
+#[tokio::test]
+async fn folder_filter_and_folder_content_are_exposed_via_dispatch() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+
+    let folder = folder_response(&keys, "f-work", "Work");
+    let filed = cipher_in_folder(&keys, "c-filed", "WorkDoc", "f-work");
+    let loose = login(&keys, "c-loose", "LooseDoc", "u", "p", "https://m.test");
+    mount_sync_with_folders(&mock, &protected_key, vec![filed, loose], vec![folder]).await;
+
+    let server = VaultwardenMcpServer::with_cache(
+        vec![account("Personal", &mock.uri(), "cid")],
+        vaultwarden_mcp::session_cache::SessionCacheOptions::disabled(),
+    )
+    .await
+    .expect("fail-soft startup");
+
+    let response = server
+        .dispatch_tool(
+            "search",
+            serde_json::json!({"query": "Doc", "folder": "Work"}),
+        )
+        .await
+        .expect("folder-scoped search");
+    let results: Vec<serde_json::Value> =
+        serde_json::from_str(&response_text(response)).expect("json array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["account"], "Personal");
+    assert_eq!(results[0]["folder"], "Work");
+    assert_eq!(results[0]["password"], serde_json::Value::Null);
+
+    let error = server
+        .dispatch_tool(
+            "search",
+            serde_json::json!({"query": "Doc", "folder": "Missing"}),
+        )
+        .await
+        .expect_err("unknown folder must fail");
+    assert!(error.to_string().contains("Work"), "{error}");
+
+    // Folder content is metadata-only: no secret payload fields.
+    let response = server
+        .dispatch_tool("list_folder_content", serde_json::json!({"folder": "Work"}))
+        .await
+        .expect("folder content");
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&response_text(response)).expect("json array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "c-filed");
+    let rendered = items[0].to_string();
+    assert!(rendered.contains("WorkDoc"));
+    assert!(items[0].get("password").is_none());
+    assert!(items[0].get("notes").is_none());
+    assert!(items[0].get("totp").is_none());
+
+    // An omitted `folder` means the "No Folder" sentinel, not "every folder":
+    // listing everything is what `search` is for.
+    let response = server
+        .dispatch_tool("list_folder_content", serde_json::json!({}))
+        .await
+        .expect("unfiled content");
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&response_text(response)).expect("json array");
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["id"], "c-loose");
+
+    // The explicit sentinel behaves identically.
+    let response = server
+        .dispatch_tool(
+            "list_folder_content",
+            serde_json::json!({"folder": "No Folder"}),
+        )
+        .await
+        .expect("sentinel content");
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&response_text(response)).expect("json array");
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["id"], "c-loose");
+}
+
+// --- Startup resilience + concurrency (plan 04 mechanisms B/C) ---
+
+/// All text blocks of a completed tool call, in order. Fan-out tools append a
+/// warning block when some accounts are unavailable.
+fn response_texts(response: rmcp::model::CallToolResponse) -> Vec<String> {
+    match response {
+        rmcp::model::CallToolResponse::Complete(result) => result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+            .collect(),
+        _ => panic!("expected a completed tool call"),
+    }
+}
+
+/// Token response for one account (distinct `access_token` per account so the
+/// sync mocks can be told apart).
+fn token_body(token: &str, protected_key: &str) -> serde_json::Value {
+    serde_json::json!({
+        "access_token": token,
+        "expires_in": 3600,
+        "token_type": "Bearer",
+        "refresh_token": "test-refresh",
+        "scope": "api",
+        "Key": protected_key,
+        "PrivateKey": "2.dummy",
+        "Kdf": 0,
+        "KdfIterations": TEST_KDF_ITERATIONS,
+    })
+}
+
+/// `/api/sync` body with explicit ciphers and folders.
+fn sync_body(
+    protected_key: &str,
+    ciphers: Vec<serde_json::Value>,
+    folders: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "Profile": {
+            "Id": "user-1",
+            "Email": TEST_EMAIL,
+            "Name": "Test User",
+            "Key": protected_key,
+            "PrivateKey": "2.dummy",
+            "Organizations": [],
+        },
+        "Folders": folders,
+        "Collections": [],
+        "Ciphers": ciphers,
+    })
+}
+
+#[tokio::test]
+async fn partial_startup_reports_the_failure_and_recovers_on_use() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+
+    // Only "Personal" has a token endpoint at startup: "Work" gets a 404, so
+    // it must fail to initialize without taking the whole server down.
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("cid-a"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(token_body("token-a", &protected_key)),
+        )
+        .mount(&mock)
+        .await;
+
+    let shared = login(&keys, "a-1", "Shared", "u", "p", "https://m.test");
+    let only_b = login(&keys, "b-1", "OnlyB", "u", "p", "https://m.test");
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("authorization", "Bearer token-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_body(
+            &protected_key,
+            vec![shared],
+            vec![],
+        )))
+        .mount(&mock)
+        .await;
+
+    let server = VaultwardenMcpServer::with_cache(
+        vec![
+            account("Personal", &mock.uri(), "cid-a"),
+            account("Work", &mock.uri(), "cid-b"),
+        ],
+        SessionCacheOptions::disabled(),
+    )
+    .await
+    .expect("fail-soft startup");
+
+    // list_accounts shows the failure instead of hiding the account.
+    let response = server
+        .dispatch_tool("list_accounts", serde_json::json!({}))
+        .await
+        .expect("list_accounts");
+    let accounts: Vec<serde_json::Value> =
+        serde_json::from_str(&response_text(response)).expect("json array");
+    assert_eq!(accounts.len(), 2);
+    let work = accounts
+        .iter()
+        .find(|a| a["label"] == "Work")
+        .expect("Work is listed");
+    assert_eq!(work["status"], "failed");
+    assert!(
+        work["error"].as_str().unwrap_or_default().contains("404"),
+        "{work}"
+    );
+
+    // Unfiltered fan-out still answers, and says that Work was not searched.
+    let response = server
+        .dispatch_tool("search", serde_json::json!({"query": "Shared"}))
+        .await
+        .expect("search");
+    let texts = response_texts(response);
+    let results: Vec<serde_json::Value> = serde_json::from_str(&texts[0]).expect("json array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["account"], "Personal");
+    let warning = texts.get(1).expect("warning block");
+    assert!(warning.contains("incomplete"), "{warning}");
+    assert!(warning.contains("Work"), "{warning}");
+
+    // An unknown label names every known one — live and failed.
+    let error = server
+        .dispatch_tool(
+            "search",
+            serde_json::json!({"query": "x", "account": "Bogus"}),
+        )
+        .await
+        .expect_err("unknown account");
+    let message = error.to_string();
+    assert!(
+        message.contains("Personal") && message.contains("Work"),
+        "{message}"
+    );
+
+    // Naming the failed account before it heals is a clear error, not `[]`.
+    let error = server
+        .dispatch_tool(
+            "search",
+            serde_json::json!({"query": "x", "account": "Work"}),
+        )
+        .await
+        .expect_err("account still down");
+    assert!(error.to_string().contains("unavailable"), "{error}");
+
+    // Once the endpoint heals, naming the account recovers it in place.
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("cid-b"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(token_body("token-b", &protected_key)),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("authorization", "Bearer token-b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_body(
+            &protected_key,
+            vec![only_b],
+            vec![],
+        )))
+        .mount(&mock)
+        .await;
+
+    let response = server
+        .dispatch_tool(
+            "search",
+            serde_json::json!({"query": "OnlyB", "account": "Work"}),
+        )
+        .await
+        .expect("recovered search");
+    let texts = response_texts(response);
+    let results: Vec<serde_json::Value> = serde_json::from_str(&texts[0]).expect("json array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["account"], "Work");
+    assert!(
+        texts.get(1).is_none(),
+        "no warning once every account is live: {texts:?}"
+    );
+
+    // list_accounts reports it healthy again.
+    let response = server
+        .dispatch_tool("list_accounts", serde_json::json!({}))
+        .await
+        .expect("list_accounts");
+    let accounts: Vec<serde_json::Value> =
+        serde_json::from_str(&response_text(response)).expect("json array");
+    let work = accounts
+        .iter()
+        .find(|a| a["label"] == "Work")
+        .expect("Work is listed");
+    assert_eq!(work["status"], "ok");
+}
+
+#[tokio::test]
+async fn concurrent_reads_sync_and_writes_do_not_deadlock() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+
+    let folder = folder_response(&keys, "f-work", "Work");
+    let filed = cipher_in_folder(&keys, "c-filed", "WorkDoc", "f-work");
+    mount_sync_with_folders(&mock, &protected_key, vec![filed], vec![folder]).await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .and(header("authorization", "Bearer test-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(login_response(
+            &keys,
+            "new-1",
+            "New Site",
+            "newuser",
+            "newpass",
+            "https://new.test",
+        )))
+        .mount(&mock)
+        .await;
+
+    let server = VaultwardenMcpServer::with_cache(
+        vec![account("Personal", &mock.uri(), "cid")],
+        SessionCacheOptions::disabled(),
+    )
+    .await
+    .expect("startup");
+
+    // Reads and a sync in flight together: the session list sits behind a
+    // read lock, so no call waits for another.
+    let (all, scoped, synced) = tokio::join!(
+        server.dispatch_tool("search", serde_json::json!({"query": "Doc"})),
+        server.dispatch_tool(
+            "search",
+            serde_json::json!({"query": "Doc", "folder": "Work"})
+        ),
+        server.dispatch_tool("sync", serde_json::json!({})),
+    );
+    all.expect("unfiltered search");
+    scoped.expect("folder-scoped search");
+    synced.expect("sync");
+
+    // Two writes on one account serialize on the per-account write lock and
+    // both complete — no deadlock, no lost update.
+    let create = serde_json::json!({
+        "account": "Personal",
+        "cipher_type": "login",
+        "name": "New Site",
+        "username": "newuser",
+        "password": "newpass",
+        "uri": "https://new.test",
+    });
+    let (first, second) = tokio::join!(
+        server.dispatch_tool("create_cipher", create.clone()),
+        server.dispatch_tool("create_cipher", create),
+    );
+    first.expect("first create");
+    second.expect("second create");
+}
+
+#[tokio::test]
+async fn sync_makes_a_new_folder_usable_by_the_filter() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+
+    let folder = folder_response(&keys, "f-work", "Work");
+    let filed = cipher_in_folder(&keys, "c-filed", "WorkDoc", "f-work");
+
+    // The startup sync has no folders; every later sync introduces one.
+    let first = sync_body(&protected_key, vec![], vec![]);
+    let rest = sync_body(&protected_key, vec![filed], vec![folder]);
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("authorization", "Bearer test-access-token"))
+        .respond_with(move |_request: &wiremock::Request| {
+            let index = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = if index == 0 {
+                first.clone()
+            } else {
+                rest.clone()
+            };
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&mock)
+        .await;
+
+    let server = VaultwardenMcpServer::with_cache(
+        vec![account("Personal", &mock.uri(), "cid")],
+        SessionCacheOptions::disabled(),
+    )
+    .await
+    .expect("startup");
+
+    // The folder is unknown until a sync introduces it.
+    let error = server
+        .dispatch_tool(
+            "search",
+            serde_json::json!({"query": "Doc", "folder": "Work"}),
+        )
+        .await
+        .expect_err("folder not known yet");
+    assert!(error.to_string().contains("Work"), "{error}");
+
+    server
+        .dispatch_tool("sync", serde_json::json!({}))
+        .await
+        .expect("sync");
+
+    let response = server
+        .dispatch_tool(
+            "search",
+            serde_json::json!({"query": "Doc", "folder": "Work"}),
+        )
+        .await
+        .expect("folder-scoped search after sync");
+    let results: Vec<serde_json::Value> =
+        serde_json::from_str(&response_text(response)).expect("json array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["id"], "c-filed");
+    assert_eq!(results[0]["folder"], "Work");
 }
