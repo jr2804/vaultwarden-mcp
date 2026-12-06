@@ -4,16 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 2026.12.0 (2026-12-05)
+
 ### Added
 
-- `vaultwarden-mcp print-config --format json|json-pretty` prints the resolved
-  accounts as JSON with secrets redacted. Text remains the default.
-- Session cache: within the cache lifetime, a restart reuses the stored access
-  and refresh tokens and derived keys instead of logging in again.
-  `--session-cache-ttl` or `VAULTWARDEN_SESSION_CACHE_TTL` sets the lifetime
-  (default 86400 seconds, `0` disables the cache) and `VAULTWARDEN_MCP_CACHE_DIR`
-  overrides the cache directory. The password is not stored. See "Session
-  cache" in `docs/configuration.md`.
 - Concurrent servers share one login: the login is single-flighted through an
   advisory lock on the shared cache directory, so N agent profiles starting at
   once cost one `client_credentials` login instead of N. A login rejected by
@@ -25,25 +19,17 @@ All notable changes to this project will be documented in this file.
   `native/systemd/vaultwarden-mcp.service`; `mise run install-service`
   installs and enables it. One daemon serving `http://127.0.0.1:8080/mcp`
   holds a single session and syncs the vault once for all clients.
-- `--secretspec-manifest` and `SECRETSPEC_MANIFEST` select the secretspec
-  manifest file.
-- The `age` and `kdbx` secretspec providers are compiled in.
 
 ### Changed
 
-- Startup messages (`--print-config` dump, HTTP `Listening on…` banner) now go
-  through the `tracing` crate instead of `println!`, respecting `RUST_LOG`
-  (default level: `info`). See the "Log level" section in `docs/configuration.md`.
-- Local builds use a mise-managed C toolchain (`conda:gcc`, `conda:binutils`).
-  On Windows, `mise` builds target `x86_64-pc-windows-gnu`; released Windows
-  binaries are still built with MSVC.
+- Default `--session-cache-ttl` raised from 1800 to 86400 seconds: the
+  binding constraint is the server's 2-hour access-token lifetime, not the
+  local cache.
+
+## 2026.11.5 (2026-11-30)
 
 ### Fixed
 
-- `edit_cipher` works on every cipher type (card, identity, SSH key), not only
-  on logins.
-- `list_accounts` advertises a valid JSON Schema input schema (it previously
-  sent an empty one).
 - Ciphers that carry their own key (`cipher.key`) now decrypt: `get_cipher`
   returns the real fields instead of an entry named after its id with every
   field null, and `search` finds them by name. An entry that still cannot be
@@ -53,6 +39,61 @@ All notable changes to this project will be documented in this file.
 - `create_cipher` and `edit_cipher` encrypt with a per-cipher key. Tool errors
   now include the full error chain, so a rejected write shows the server's
   response text.
+
+## 2026.11.3 (2026-11-25)
+
+### Added
+
+- `vaultwarden-mcp print-config --format json|json-pretty` prints the resolved
+  accounts as JSON with secrets redacted. Text remains the default.
+- Session cache: within the cache lifetime, a restart reuses the stored access
+  and refresh tokens and derived keys instead of logging in again.
+  `--session-cache-ttl` or `VAULTWARDEN_SESSION_CACHE_TTL` sets the lifetime
+  (default 1800 seconds, `0` disables the cache) and `VAULTWARDEN_MCP_CACHE_DIR`
+  overrides the cache directory. The password is not stored. See "Session
+  cache" in `docs/configuration.md`.
+
+### Changed
+
+- Local builds use a mise-managed C toolchain (`conda:gcc`, `conda:binutils`).
+  On Windows, `mise` builds target `x86_64-pc-windows-gnu`; released Windows
+  binaries are still built with MSVC.
+
+## 2026.11.2 (2026-11-24)
+
+### Changed
+
+- Startup messages (`--print-config` dump, HTTP `Listening on…` banner) now go
+  through the `tracing` crate instead of `println!`, respecting `RUST_LOG`
+  (default level: `info`). See the "Log level" section in
+  `docs/configuration.md`.
+
+## 2026.11.0 (2026-11-24)
+
+### Fixed
+
+- `edit_cipher` works on every cipher type (card, identity, SSH key), not only
+  on logins.
+
+## 2026.8.5 (2026-08-12)
+
+### Fixed
+
+- `list_accounts` advertises a valid JSON Schema input schema (it previously
+  sent an empty one).
+
+## 2026.8.4 (2026-08-10)
+
+### Added
+
+- `--secretspec-manifest` and `SECRETSPEC_MANIFEST` select the secretspec
+  manifest file.
+
+## 2026.8.3 (2026-08-10)
+
+### Added
+
+- The `age` and `kdbx` secretspec providers are compiled in.
 
 ## 2026.8.0 (2026-08-05)
 

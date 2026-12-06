@@ -136,28 +136,22 @@ jobs:
           done
           ls -la release/
 
+      - name: Extract release notes from CHANGELOG
+        # Release notes come from the `## Unreleased` section of
+        # CHANGELOG.md — write the notes together with the change itself.
+        # Nothing else is injected; GitHub's generate_release_notes appends
+        # the full-changelog link. An absent/empty section yields an empty
+        # body.
+        run: |
+          awk '/^## Unreleased/{on=1; next} on && /^## /{on=0} on' CHANGELOG.md > release-notes.md
+          # Trim leading blank lines so an empty section yields an empty file.
+          sed -i '/./,$!d' release-notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
-          body: |
-            ## vaultwarden-mcp ${{ github.ref_name }}
-
-            Prebuilt binaries for all platforms. Download the binary for your OS/architecture.
-
-            ### Quick start
-            ```bash
-            # Download and make executable (Linux/macOS)
-            chmod +x vaultwarden-mcp
-
-            # Run as MCP server (stdio transport)
-            export VAULTWARDEN_SERVER=https://your-vault.example.com
-            export VAULTWARDEN_CLIENT_ID="your-client-id"
-            export VAULTWARDEN_CLIENT_SECRET="your-client-secret"
-            export VAULTWARDEN_PASSWORD="your-vault-password"
-
-            ./vaultwarden-mcp serve --transport stdio
-            ```
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             release/vaultwarden-mcp-linux-x86_64

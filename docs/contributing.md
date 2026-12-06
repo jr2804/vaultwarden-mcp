@@ -86,6 +86,11 @@ Releases are fully automated:
    the commit body (docs, explanations) does NOT skip — the directive must be
    on the subject line. The workflow exits early — no bump, no tag, no release.
 
+The release notes come from the `## Unreleased` section of `CHANGELOG.md`:
+write a bullet under `### Added` / `### Changed` / `### Fixed` there in the
+same commit as the change, and the release workflow turns that section into
+the GitHub release body (nothing else is injected).
+
 Manual fallback (still supported):
 
 1. Bump the version in `native/Cargo.toml` (and `native/Cargo.lock`)
