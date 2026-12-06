@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- Linux x86_64 release binaries are built for baseline `x86-64` again. The
+  2026.11.5–2026.12.1 builds required x86-64-v3 (AVX2) and died with
+  `Illegal instruction` on older CPUs during the first TLS handshake; the
+  release workflow now pins Ubuntu 24.04 and passes explicit baseline
+  `target-cpu`/`-march` flags.
+
+## 2026.12.1 (2026-12-06)
+
 ### Added
 
 - Folder organization: `list_folder_content` lists the entries inside a folder

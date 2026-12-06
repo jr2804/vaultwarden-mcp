@@ -22,25 +22,36 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Pin 24.04: ubuntu-latest moved to 26.04, whose GCC 15 defaults to
+          # x86-64-v3. That leaked into ring's C cpu-detection code and made
+          # the static binary die with SIGILL on pre-AVX CPUs (2026.12.1).
           - target: x86_64-unknown-linux-musl
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             artifact_name: vaultwarden-mcp-linux-x86_64
             binary_name: vaultwarden-mcp
+            rustflags: "-C target-cpu=x86-64"
+            cflags: "-march=x86-64 -mtune=generic"
 
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             artifact_name: vaultwarden-mcp-linux-aarch64
             binary_name: vaultwarden-mcp
+            rustflags: ""
+            cflags: ""
 
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             artifact_name: vaultwarden-mcp-windows-x86_64
             binary_name: vaultwarden-mcp.exe
+            rustflags: ""
+            cflags: ""
 
           - target: aarch64-apple-darwin
             runner: macos-latest
             artifact_name: vaultwarden-mcp-macos-aarch64
             binary_name: vaultwarden-mcp
+            rustflags: ""
+            cflags: ""
 
     steps:
       - uses: actions/checkout@v4
@@ -68,6 +79,12 @@ jobs:
             ${{ matrix.runner }}-${{ matrix.target }}-cargo-
 
       - name: Build release binary
+        # Baseline x86-64 only: the release binary must run on CPUs without
+        # AVX/AVX2 (e.g. Celeron J6413, max x86-64-v2).
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          CFLAGS: ${{ matrix.cflags }}
+          CFLAGS_x86_64_unknown_linux_musl: ${{ matrix.cflags }}
         run: cargo build --release --target ${{ matrix.target }}
         working-directory: native
 

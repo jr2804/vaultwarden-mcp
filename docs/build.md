@@ -65,6 +65,11 @@ The project targets are:
 
 The release workflow still builds the MSVC target; Windows GNU builds still need validation.
 
+The x86_64 Linux release is built for baseline `x86-64` (SSE2) so it runs on
+pre-AVX CPUs. Do not raise this to `x86-64-v2`/`v3` without checking the
+compatibility requirement first; GCC 15 on Ubuntu 26.04 defaults to v3 and will
+silently make the static binary crash with `Illegal instruction` on older hosts.
+
 Cross-compilation requires the appropriate Rust target and system linker. For example:
 
 ```bash
