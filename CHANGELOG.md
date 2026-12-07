@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Linux x86_64 release binaries now target `x86-64-v2` (SSE4.2/POPCNT, no AVX)
+  and build on `ubuntu-latest`. The workflow forces `-C target-cpu=x86-64-v2`
+  for Rust and `-march=x86-64-v2 -mtune=generic` for C, because Ubuntu 26.04's
+  GCC 15 defaults to `x86-64-v3`.
+
+## 2026.12.2 (2026-12-07)
+
 ### Fixed
 
 - Linux x86_64 release binaries are built for baseline `x86-64` again. The

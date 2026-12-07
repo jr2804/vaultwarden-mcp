@@ -22,15 +22,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Pin 24.04: ubuntu-latest moved to 26.04, whose GCC 15 defaults to
-          # x86-64-v3. That leaked into ring's C cpu-detection code and made
-          # the static binary die with SIGILL on pre-AVX CPUs (2026.12.1).
+          # ubuntu-latest (26.04) defaults to x86-64-v3; force v2 explicitly
+          # for both Rust and C so the binary runs on SSE4.2/POPCNT CPUs.
           - target: x86_64-unknown-linux-musl
-            runner: ubuntu-24.04
+            runner: ubuntu-latest
             artifact_name: vaultwarden-mcp-linux-x86_64
             binary_name: vaultwarden-mcp
-            rustflags: "-C target-cpu=x86-64"
-            cflags: "-march=x86-64 -mtune=generic"
+            rustflags: "-C target-cpu=x86-64-v2"
+            cflags: "-march=x86-64-v2 -mtune=generic"
 
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
@@ -79,8 +78,9 @@ jobs:
             ${{ matrix.runner }}-${{ matrix.target }}-cargo-
 
       - name: Build release binary
-        # Baseline x86-64 only: the release binary must run on CPUs without
-        # AVX/AVX2 (e.g. Celeron J6413, max x86-64-v2).
+        # x86-64-v2 (SSE4.2/POPCNT, no AVX) is the compatibility floor: the
+        # release binary must run on CPUs like the Celeron J6413. ubuntu-latest
+        # (26.04) defaults to v3, so the matrix forces v2 for Rust and C.
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
           CFLAGS: ${{ matrix.cflags }}

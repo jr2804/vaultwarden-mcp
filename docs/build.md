@@ -65,10 +65,12 @@ The project targets are:
 
 The release workflow still builds the MSVC target; Windows GNU builds still need validation.
 
-The x86_64 Linux release is built for baseline `x86-64` (SSE2) so it runs on
-pre-AVX CPUs. Do not raise this to `x86-64-v2`/`v3` without checking the
-compatibility requirement first; GCC 15 on Ubuntu 26.04 defaults to v3 and will
-silently make the static binary crash with `Illegal instruction` on older hosts.
+The x86_64 Linux release is built for `x86-64-v2` (SSE4.2/POPCNT, no AVX) so it
+runs on pre-AVX CPUs such as the Celeron J6413. The runner is `ubuntu-latest`
+(26.04), whose GCC 15 defaults to `x86-64-v3`; the workflow therefore forces
+`-C target-cpu=x86-64-v2` for Rust and `-march=x86-64-v2 -mtune=generic` for C.
+Do not raise this to `x86-64-v3` without checking the compatibility requirement
+first — v3 code crashes with `Illegal instruction` on older hosts.
 
 Cross-compilation requires the appropriate Rust target and system linker. For example:
 
