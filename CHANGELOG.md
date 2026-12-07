@@ -11,6 +11,14 @@ All notable changes to this project will be documented in this file.
   for Rust and `-march=x86-64-v2 -mtune=generic` for C, because Ubuntu 26.04's
   GCC 15 defaults to `x86-64-v3`.
 
+### Fixed
+
+- Writes (`create_cipher`, `edit_cipher`, `move_cipher`, folder create/rename,
+  soft-delete/restore) now speak the server's wire dialect. Vaultwarden <= 1.30
+  expects PascalCase request bodies (`Type`, `Name`, `Key`, `FolderId`) and
+  rejected our camelCase bodies with `422 Unprocessable Entity`; the dialect is
+  detected from the sync payload and applied to every outgoing body.
+
 ## 2026.12.2 (2026-12-07)
 
 ### Fixed

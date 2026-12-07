@@ -73,6 +73,10 @@ pub struct VaultwardenSession {
     /// Serializes state-changing calls per account (write tools hold it for
     /// the whole call); read tools never take it.
     write_lock: tokio::sync::Mutex<()>,
+    /// Vaultwarden <= 1.30 expects PascalCase request bodies (`Type`, `Name`,
+    /// `Key`, `FolderId`); >= 1.31 expects camelCase. Detected from the sync
+    /// payload so writes speak the server's dialect.
+    pascal_case_api: bool,
 }
 
 /// A session restored from the shared on-disk cache.
@@ -97,6 +101,7 @@ enum Acquired {
         cipher_keys: HashMap<String, String>,
         crypto_keys: CryptoKeys,
         encrypted_key: String,
+        pascal_case: bool,
     },
 }
 
@@ -193,7 +198,7 @@ impl VaultwardenSession {
             cache_options.lock_timeout(),
         );
 
-        let (auth, sync, cipher_keys, crypto_keys, encrypted_key, from_cache) =
+        let (auth, sync, cipher_keys, crypto_keys, encrypted_key, from_cache, pascal_case) =
             Self::acquire_session(
                 &api,
                 &http,
@@ -259,6 +264,7 @@ impl VaultwardenSession {
             ciphers: tokio::sync::RwLock::new(entries),
             folders: tokio::sync::RwLock::new(folder_entries),
             write_lock: tokio::sync::Mutex::new(()),
+            pascal_case_api: pascal_case,
         })
     }
 
@@ -282,6 +288,7 @@ impl VaultwardenSession {
         CryptoKeys,
         String,
         bool,
+        bool,
     )> {
         loop {
             match Self::obtain_auth(
@@ -304,8 +311,17 @@ impl VaultwardenSession {
                     cipher_keys,
                     crypto_keys,
                     encrypted_key,
+                    pascal_case,
                 } => {
-                    return Ok((auth, *sync, cipher_keys, crypto_keys, encrypted_key, false));
+                    return Ok((
+                        auth,
+                        *sync,
+                        cipher_keys,
+                        crypto_keys,
+                        encrypted_key,
+                        false,
+                        pascal_case,
+                    ));
                 }
                 // A cached session still has to sync — outside the lock, so
                 // that waiting processes are not serialized behind it.
@@ -315,7 +331,7 @@ impl VaultwardenSession {
                     email,
                     key_hash,
                 } => {
-                    let (sync, cipher_keys) =
+                    let (sync, cipher_keys, pascal_case) =
                         match Self::fetch_sync(http, server, &auth.access_token).await {
                             Ok(result) => result,
                             Err(error) if is_auth_error(&error) => {
@@ -336,7 +352,15 @@ impl VaultwardenSession {
                     };
                     if sync.profile.email == email && encrypted_key_hash(&encrypted_key) == key_hash
                     {
-                        return Ok((auth, sync, cipher_keys, crypto_keys, encrypted_key, true));
+                        return Ok((
+                            auth,
+                            sync,
+                            cipher_keys,
+                            crypto_keys,
+                            encrypted_key,
+                            true,
+                            pascal_case,
+                        ));
                     }
                     // The vault key changed under us: the cached derived keys
                     // are stale, so drop them and log in again.
@@ -430,7 +454,7 @@ impl VaultwardenSession {
             }
         }
 
-        let (auth, sync, cipher_keys, crypto_keys, encrypted_key) =
+        let (auth, sync, cipher_keys, crypto_keys, encrypted_key, pascal_case) =
             Self::authenticate_and_sync(api, http, server, client_id, client_secret, password)
                 .await?;
         // Persist before releasing the lock: the next process in line reads
@@ -450,6 +474,7 @@ impl VaultwardenSession {
             cipher_keys,
             crypto_keys,
             encrypted_key,
+            pascal_case,
         })
     }
 
@@ -488,6 +513,7 @@ impl VaultwardenSession {
         HashMap<String, String>,
         CryptoKeys,
         String,
+        bool,
     )> {
         let token: TokenResponse = login_with_retry(api, client_id, client_secret)
             .await
@@ -495,7 +521,7 @@ impl VaultwardenSession {
         let auth = AuthState::from_token(&token, None)?;
         let kdf_iterations = token.kdf_iterations.unwrap_or(600_000);
 
-        let (sync, cipher_keys) = Self::fetch_sync(http, server, &auth.access_token)
+        let (sync, cipher_keys, pascal_case) = Self::fetch_sync(http, server, &auth.access_token)
             .await
             .context("failed to sync vault — credential verification step")?;
         let email = sync.profile.email.clone();
@@ -513,7 +539,14 @@ impl VaultwardenSession {
         let crypto_keys = master_key.decrypt_symmetric_key(&encrypted_key).context(
             "failed to decrypt symmetric key — vault password is wrong (HMAC verification)",
         )?;
-        Ok((auth, sync, cipher_keys, crypto_keys, encrypted_key))
+        Ok((
+            auth,
+            sync,
+            cipher_keys,
+            crypto_keys,
+            encrypted_key,
+            pascal_case,
+        ))
     }
 
     /// Fetch the raw sync payload, extract per-cipher `key` values, then
@@ -525,7 +558,7 @@ impl VaultwardenSession {
         http: &reqwest::Client,
         server: &str,
         access_token: &str,
-    ) -> Result<(SyncResponse, HashMap<String, String>)> {
+    ) -> Result<(SyncResponse, HashMap<String, String>, bool)> {
         let raw = crate::api_write::get_sync_raw(http, server, access_token).await?;
         parse_sync_response(raw)
     }
@@ -572,7 +605,8 @@ impl VaultwardenSession {
         // Acquire write lock to serialize folder creation.
         let enc_name = self.encrypt_str(name)?;
         let client = self.write_client()?;
-        let body = serde_json::json!({ "name": enc_name });
+        let mut body = serde_json::json!({ "name": enc_name });
+        self.localize_outgoing(&mut body);
         let created = self
             .authenticated(|access_token| async move {
                 crate::api_write::create_folder(&client, &self.server_url, &access_token, &body)
@@ -581,8 +615,10 @@ impl VaultwardenSession {
             .await
             .context("failed to auto-create folder")?;
 
-        let folder_id = created["id"]
-            .as_str()
+        let folder_id = created
+            .get("id")
+            .or_else(|| created.get("Id"))
+            .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .ok_or_else(|| anyhow::anyhow!("folder create response missing id"))?;
         let decrypted_name =
@@ -863,7 +899,11 @@ fn unwrap_cipher_key(keys: &CryptoKeys, encrypted: &str) -> Result<CryptoKeys> {
 /// typed `SyncResponse` deserialization drops them.
 fn parse_sync_response(
     value: serde_json::Value,
-) -> Result<(SyncResponse, HashMap<String, String>)> {
+) -> Result<(SyncResponse, HashMap<String, String>, bool)> {
+    // Vaultwarden <= 1.30 speaks PascalCase (`Ciphers`, `Profile`, `Type`,
+    // `Name`, ...); >= 1.31 switched to camelCase. The sync payload's casing
+    // tells us which dialect the server expects on writes.
+    let pascal_case = value.get("Ciphers").is_some() || value.get("Profile").is_some();
     let cipher_keys = value
         .get("ciphers")
         .or_else(|| value.get("Ciphers"))
@@ -880,7 +920,55 @@ fn parse_sync_response(
         })
         .unwrap_or_default();
     let response = serde_json::from_value(value).context("failed to parse sync response")?;
-    Ok((response, cipher_keys))
+    Ok((response, cipher_keys, pascal_case))
+}
+
+/// Recursively rewrite the first letter of every object key. Bitwarden's two
+/// wire dialects differ only in that letter (`folderId` vs `FolderId`), so this
+/// converts between them without touching values (the ciphertext).
+fn rewrite_key_case(value: &mut serde_json::Value, upper: bool) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let entries: Vec<(String, serde_json::Value)> = std::mem::take(map)
+                .into_iter()
+                .map(|(k, mut v)| {
+                    rewrite_key_case(&mut v, upper);
+                    let mut chars = k.chars();
+                    let first = match chars.next() {
+                        Some(c) => {
+                            if upper {
+                                c.to_uppercase().collect::<String>()
+                            } else {
+                                c.to_lowercase().collect::<String>()
+                            }
+                        }
+                        None => String::new(),
+                    };
+                    (format!("{first}{}", chars.as_str()), v)
+                })
+                .collect();
+            for (k, v) in entries {
+                map.insert(k, v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                rewrite_key_case(item, upper);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Normalize a server response to camelCase so the rest of the code can read
+/// `type`, `key`, `id`, ... regardless of the server's dialect.
+fn camel_case_keys(value: &mut serde_json::Value) {
+    rewrite_key_case(value, false);
+}
+
+/// Convert an outgoing camelCase body to the server's dialect.
+fn pascal_case_keys(value: &mut serde_json::Value) {
+    rewrite_key_case(value, true);
 }
 
 /// Decrypt an encrypted string using CryptoKeys
@@ -1085,7 +1173,7 @@ impl VaultwardenSession {
     /// renamed, and deleted folders become visible without a restart.
     pub async fn sync(&self) -> Result<SyncSummary> {
         let http = self.http.clone();
-        let (sync_resp, cipher_keys) = self
+        let (sync_resp, cipher_keys, _pascal_case) = self
             .authenticated(|access_token| async move {
                 Self::fetch_sync(&http, &self.server_url, &access_token).await
             })
@@ -1314,6 +1402,15 @@ impl VaultwardenSession {
         Ok(self.http.clone())
     }
 
+    /// Speak the server's wire dialect on outgoing bodies. Vaultwarden <= 1.30
+    /// deserializes PascalCase (`Type`, `Name`, `Key`, `FolderId`) and rejects
+    /// camelCase with 422; >= 1.31 is the reverse. Values are never touched.
+    fn localize_outgoing(&self, body: &mut serde_json::Value) {
+        if self.pascal_case_api {
+            pascal_case_keys(body);
+        }
+    }
+
     /// Refresh the in-memory cipher cache after a successful write so the next
     /// `search` / `get_cipher` reflects the change without a manual `sync`.
     /// The cipher JSON returned by the server is decrypted and spliced in.
@@ -1404,6 +1501,7 @@ impl VaultwardenSession {
             let fid = self.ensure_folder_id(folder_name).await?;
             body["folderId"] = serde_json::Value::String(fid);
         }
+        self.localize_outgoing(&mut body);
         let created = self
             .authenticated(|access_token| async move {
                 crate::api_write::create_cipher(&client, &self.server_url, &access_token, &body)
@@ -1465,6 +1563,10 @@ impl VaultwardenSession {
             })
             .await
             .with_context(|| format!("failed to fetch cipher '{cipher_id}' for edit"))?;
+
+        // Normalize the server's dialect to camelCase so the overlay below can
+        // read `type`/`key` and write `name`/`login`/... uniformly.
+        camel_case_keys(&mut body);
 
         let cipher_type = body.get("type").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
 
@@ -1550,7 +1652,8 @@ impl VaultwardenSession {
             body["fields"] = serde_json::Value::Array(encrypt_fields(fields, keys)?);
         }
 
-        // 3. Full-replace PUT with the merged body.
+        // 3. Full-replace PUT with the merged body, in the server's dialect.
+        self.localize_outgoing(&mut body);
         let updated = self
             .authenticated(|access_token| async move {
                 crate::api_write::edit_cipher(
@@ -1573,10 +1676,11 @@ impl VaultwardenSession {
         let client = self.write_client()?;
         // The /delete endpoint expects the current cipher body (type + name).
         let current = self.get_cipher(cipher_id).await?;
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
         "type": cipher_type_u8(&current.cipher_type),
             "name": self.encrypt_str(&current.name)?,
         });
+        self.localize_outgoing(&mut body);
         let updated = self
             .authenticated(|access_token| async move {
                 crate::api_write::soft_delete_cipher(
@@ -1600,13 +1704,14 @@ impl VaultwardenSession {
         let _write_guard = self.write_lock.lock().await;
         let client = self.write_client()?;
         let current = self.get_cipher(cipher_id).await.ok();
-        let body = match current {
+        let mut body = match current {
             Some(c) => serde_json::json!({
             "type": cipher_type_u8(&c.cipher_type),
                 "name": self.encrypt_str(&c.name)?,
             }),
             None => serde_json::json!({}),
         };
+        self.localize_outgoing(&mut body);
         let updated = self
             .authenticated(|access_token| async move {
                 crate::api_write::restore_cipher(
@@ -1643,7 +1748,8 @@ impl VaultwardenSession {
         let _write_guard = self.write_lock.lock().await;
         let enc_name = self.encrypt_str(name)?;
         let client = self.write_client()?;
-        let body = serde_json::json!({ "name": enc_name });
+        let mut body = serde_json::json!({ "name": enc_name });
+        self.localize_outgoing(&mut body);
         let created = self
             .authenticated(|access_token| async move {
                 crate::api_write::create_folder(&client, &self.server_url, &access_token, &body)
@@ -1652,8 +1758,10 @@ impl VaultwardenSession {
             .await
             .context("failed to create folder")?;
 
-        let folder_id = created["id"]
-            .as_str()
+        let folder_id = created
+            .get("id")
+            .or_else(|| created.get("Id"))
+            .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("folder create response missing id"))?
             .to_string();
         let decrypted_name =
@@ -1677,7 +1785,8 @@ impl VaultwardenSession {
         let enc_name = self.encrypt_str(new_name)?;
         let client = self.write_client()?;
         let request_folder_id = folder_id.clone();
-        let body = serde_json::json!({ "name": enc_name });
+        let mut body = serde_json::json!({ "name": enc_name });
+        self.localize_outgoing(&mut body);
         let _updated = self
             .authenticated(|access_token| async move {
                 crate::api_write::rename_folder(
@@ -1804,4 +1913,50 @@ fn error_chain_summary(error: &anyhow::Error) -> String {
         .map(|cause| cause.to_string())
         .collect::<Vec<_>>()
         .join(": ")
+}
+
+#[cfg(test)]
+mod key_case_tests {
+    use super::{camel_case_keys, pascal_case_keys};
+    use serde_json::json;
+
+    #[test]
+    fn pascal_and_camel_round_trip_nested_keys() {
+        let original = json!({
+            "type": 1,
+            "name": "2.ciphertext|value",
+            "folderId": null,
+            "login": {
+                "username": "2.u",
+                "uris": [{ "uri": "2.x", "match": null }],
+            },
+            "fields": [{ "name": "2.f", "value": "2.v", "type": 0 }],
+        });
+        let mut pascal = original.clone();
+        pascal_case_keys(&mut pascal);
+        assert_eq!(pascal["Type"], 1);
+        assert_eq!(pascal["FolderId"], json!(null));
+        assert_eq!(pascal["Login"]["Username"], "2.u");
+        assert_eq!(pascal["Login"]["Uris"][0]["Uri"], "2.x");
+        assert_eq!(pascal["Login"]["Uris"][0]["Match"], json!(null));
+        assert_eq!(pascal["Fields"][0]["Name"], "2.f");
+        // Values (ciphertext) are never rewritten.
+        assert_eq!(pascal["Name"], "2.ciphertext|value");
+        let mut back = pascal;
+        camel_case_keys(&mut back);
+        assert_eq!(back, original);
+    }
+
+    #[test]
+    fn camel_case_keys_normalizes_a_legacy_payload() {
+        let mut legacy = json!({
+            "Type": 3,
+            "Key": "2.wrapped",
+            "Card": { "Brand": "2.b" },
+        });
+        camel_case_keys(&mut legacy);
+        assert_eq!(legacy["type"], 3);
+        assert_eq!(legacy["key"], "2.wrapped");
+        assert_eq!(legacy["card"]["brand"], "2.b");
+    }
 }

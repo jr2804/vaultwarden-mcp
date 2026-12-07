@@ -42,6 +42,29 @@ async fn mount_token(mock: &MockServer, protected_key: &str) {
 
 /// Mount `/api/sync` returning a profile (with the protected key) plus the
 /// given ciphers as raw JSON values (already encrypted).
+/// Test-only mirror of the lib's key-case rewrite: capitalize the first letter
+/// of every object key recursively (values untouched).
+fn pascal_keys(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let mut chars = k.chars();
+                let head = chars
+                    .next()
+                    .map(|c| c.to_uppercase().collect::<String>())
+                    .unwrap_or_default();
+                out.insert(format!("{head}{}", chars.as_str()), pascal_keys(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(pascal_keys).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 async fn mount_sync(mock: &MockServer, protected_key: &str, ciphers_json: Vec<serde_json::Value>) {
     let body = serde_json::json!({
         "Profile": {
@@ -488,19 +511,103 @@ async fn create_cipher_sends_item_key_and_encrypts_fields_with_it() {
         .expect("create request");
     let body: serde_json::Value = serde_json::from_slice(&post.body).expect("json body");
 
-    let wrapped = body["key"]
+    let wrapped = body["Key"]
         .as_str()
-        .expect("create body carries cipher.key");
+        .expect("create body carries cipher.Key (legacy PascalCase server)");
     let item = unwrap_item_key(&keys, wrapped);
     assert_eq!(
-        item.decrypt_to_string(body["name"].as_str().expect("name"))
+        item.decrypt_to_string(body["Name"].as_str().expect("name"))
             .expect("name decrypts"),
         "Created Item"
     );
     assert_eq!(
-        item.decrypt_to_string(body["login"]["username"].as_str().expect("username"))
+        item.decrypt_to_string(body["Login"]["Username"].as_str().expect("username"))
             .expect("username decrypts"),
         "created-user"
+    );
+}
+
+#[tokio::test]
+async fn create_cipher_speaks_camel_case_on_modern_servers() {
+    let mock = MockServer::start().await;
+    let (keys, protected_key) = derive_test_keys();
+    mount_token(&mock, &protected_key).await;
+    // Vaultwarden >= 1.31 returns a camelCase sync payload.
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("authorization", "Bearer test-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "profile": {
+                "id": "user-1",
+                "email": TEST_EMAIL,
+                "name": "Test User",
+                "key": protected_key,
+                "privateKey": "2.dummy",
+                "organizations": [],
+            },
+            "folders": [],
+            "collections": [],
+            "ciphers": [],
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .and(header("authorization", "Bearer test-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(login_response(
+            &keys,
+            "new-item",
+            "Modern Item",
+            "modern-user",
+            "modern-pass",
+            "https://modern.test",
+        )))
+        .mount(&mock)
+        .await;
+
+    let session = VaultwardenSession::new(&mock.uri(), "cid", "csec", TEST_PASSWORD, true)
+        .await
+        .expect("connect");
+    session
+        .create_cipher(CipherInput {
+            cipher_type: WriteCipherType::Login,
+            name: "Modern Item".into(),
+            username: Some("modern-user".into()),
+            password: Some("modern-pass".into()),
+            uri: Some("https://modern.test".into()),
+            totp: None,
+            notes: None,
+            fields: None,
+            folder: None,
+        })
+        .await
+        .expect("create");
+
+    let requests = mock.received_requests().await.expect("requests");
+    let post = requests
+        .iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/api/ciphers")
+        .expect("create request");
+    let body: serde_json::Value = serde_json::from_slice(&post.body).expect("json body");
+    assert!(
+        body.get("type").is_some(),
+        "modern server gets camelCase type"
+    );
+    assert!(
+        body.get("name").is_some(),
+        "modern server gets camelCase name"
+    );
+    assert!(
+        body.get("key").is_some(),
+        "modern server gets camelCase key"
+    );
+    assert!(body.get("Type").is_none(), "no PascalCase leakage");
+    assert!(body.get("Name").is_none(), "no PascalCase leakage");
+    let item = unwrap_item_key(&keys, body["key"].as_str().expect("key"));
+    assert_eq!(
+        item.decrypt_to_string(body["name"].as_str().expect("name"))
+            .expect("name decrypts"),
+        "Modern Item"
     );
 }
 
@@ -591,10 +698,10 @@ async fn edit_cipher_reencrypts_with_the_cipher_item_key() {
         .find(|r| r.method.as_str() == "PUT" && r.url.path() == "/api/ciphers/edit-item")
         .expect("edit request");
     let body: serde_json::Value = serde_json::from_slice(&put.body).expect("json body");
-    let sent_key = unwrap_item_key(&keys, body["key"].as_str().expect("key preserved"));
+    let sent_key = unwrap_item_key(&keys, body["Key"].as_str().expect("key preserved"));
     assert_eq!(
         sent_key
-            .decrypt_to_string(body["name"].as_str().expect("name"))
+            .decrypt_to_string(body["Name"].as_str().expect("name"))
             .expect("name decrypts with item key"),
         "New Name"
     );
@@ -1195,9 +1302,9 @@ async fn edit_cipher_on_card_moves_folder_and_preserves_card_data() {
         .find(|r| r.method == "PUT" && r.url.path() == "/api/ciphers/card-1")
         .expect("PUT request recorded");
     let body: serde_json::Value = serde_json::from_slice(&put.body).expect("PUT body json");
-    assert_eq!(body["type"], 3);
-    assert_eq!(body["card"], card["card"]);
-    assert_eq!(body["folderId"], "bf-f");
+    assert_eq!(body["Type"], 3);
+    assert_eq!(body["Card"], pascal_keys(&card["card"]));
+    assert_eq!(body["FolderId"], "bf-f");
 }
 
 #[tokio::test]
@@ -1252,9 +1359,9 @@ async fn edit_cipher_on_card_renames_and_keeps_type() {
         .find(|r| r.method == "PUT" && r.url.path() == "/api/ciphers/card-2")
         .expect("PUT request recorded");
     let body: serde_json::Value = serde_json::from_slice(&put.body).expect("PUT body json");
-    assert_eq!(body["type"], 3);
-    assert_eq!(body["card"], card["card"]);
-    assert!(body["name"].as_str().is_some_and(|s| s != "Old Name"));
+    assert_eq!(body["Type"], 3);
+    assert_eq!(body["Card"], pascal_keys(&card["card"]));
+    assert!(body["Name"].as_str().is_some_and(|s| s != "Old Name"));
 }
 
 #[tokio::test]

@@ -156,6 +156,11 @@ answers every MCP client from memory.
   AES-256-CBC + HMAC-SHA256 envelope the read path decrypts, with a fresh random
   IV per field; round-trip is verified against the upstream
   `CryptoKeys::decrypt_to_string` in tests
+- **Server wire dialect** — Vaultwarden <= 1.30 deserializes PascalCase request
+  bodies (`Type`, `Name`, `Key`, `FolderId`); >= 1.31 uses camelCase. The dialect
+  is detected from the sync payload and every outgoing write body is converted
+  to match, while incoming raw cipher JSON is normalized to camelCase. Reads
+  accept both casings via the upstream serde aliases.
 
 ## Dependencies
 

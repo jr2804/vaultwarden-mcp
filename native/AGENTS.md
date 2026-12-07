@@ -73,6 +73,11 @@ for writes.
   cipher (type-specific data preserved verbatim). Edit is partial-overlay
   (`None` = unchanged, `Some(None)` = clear). Hard-delete is permanent;
   soft-delete + restore round-trip via `deletedDate`.
+- Wire-dialect contract: Vaultwarden <= 1.30 deserializes **PascalCase** request
+  bodies (`Type`, `Name`, `Key`, `FolderId`); >= 1.31 uses camelCase. The dialect
+  is detected from the sync payload (`pascal_case_api`), every outgoing body is
+  converted via `localize_outgoing`, and incoming raw cipher JSON is normalized
+  to camelCase before overlay. Sending the wrong dialect yields `422`.
 - Folder contract: folders are referenced **by name** in the MCP surface; id↔name
   mapping is internal. `create_cipher`/`edit_cipher` accept an optional `folder`;
   a name that doesn't exist is auto-created via `POST /api/folders` (write-locked).
