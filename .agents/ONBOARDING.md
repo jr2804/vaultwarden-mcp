@@ -6,9 +6,9 @@ project structure or tooling changes significantly.
 ## Project
 
 MCP server for Vaultwarden (Bitwarden-compatible password manager). Pure Rust
-binary exposing `search`, `get_cipher`, `sync`, `list_accounts` over MCP v3.0
-(stdio or Streamable HTTP). Full docs at [README.md](../README.md) and
-[docs/](../docs/).
+binary exposing read, write, and folder tools over MCP v3.0 (stdio or Streamable
+HTTP) — tool list in [native/AGENTS.md](../native/AGENTS.md). Full docs at
+[README.md](../README.md) and [docs/](../docs/).
 
 ## Quick start
 
@@ -60,9 +60,8 @@ Two layers, merged with env vars winning per field:
    multi-account mode reads `VAULTWARDEN_ACCOUNTS=jan,work` plus per-account
    `VAULTWARDEN_ACCOUNT_<NAME>_*` vars. Full matrix — [.agents/FILES.md](FILES.md).
 
-Secret fields can be referenced via `secret://<name>` URIs (parsed today;
-secretspec runtime resolution is the planned follow-up —
-[.agents/plans/01-config.md](../.agents/plans/01-config.md)).
+Secret fields can be referenced via `secret://<name>` URIs, resolved at startup
+via secretspec — see [docs/configuration.md](../docs/configuration.md).
 
 ```bash
 # Show effective config
@@ -79,7 +78,7 @@ vaultwarden-mcp print-config --config ./vaultwarden-mcp.toml
 | [docs/architecture.md](../docs/architecture.md) | System diagram, data flow, security model |
 | [native/src/main.rs](../native/src/main.rs) | CLI entrypoint (`clap`): `serve` + `print-config` subcommands, transport + config selection |
 | [native/src/lib.rs](../native/src/lib.rs) | Library root: `VaultwardenSession`, REST client, crypto (PBKDF2, AES decrypt) |
-| [native/src/mcp.rs](../native/src/mcp.rs) | `ServerHandler` impl — `search`, `get_cipher`, `sync`, `list_accounts`; `AccountConfig` struct |
+| [native/src/mcp.rs](../native/src/mcp.rs) | `ServerHandler` impl — read/write/folder tool list, `AccountConfig` |
 | [native/src/config.rs](../native/src/config.rs) | TOML config-file loader + env-var merge + `secret://` URI validation |
 
 ## Where to dig deeper
