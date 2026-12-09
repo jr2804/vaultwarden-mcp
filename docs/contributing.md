@@ -80,11 +80,13 @@ Releases are fully automated:
    version in `native/Cargo.toml` + `Cargo.lock`, commits it, creates the
    `YYYY.M.N` tag, and dispatches `release.yml` to build binaries + publish the
    GitHub release. Nothing to do manually.
-2. **Skip a release** → end the commit's **subject line** with the magic marker
-   `[skip-release]` (e.g. `fix: typo [skip-release]`). The workflow checks
-   only the first line of the head commit, so a bare mention of the marker in
-   the commit body (docs, explanations) does NOT skip — the directive must be
-   on the subject line. The workflow exits early — no bump, no tag, no release.
+2. **Skip a release** → either marker works:
+   - `[skip release]` (space) anywhere in the head commit message — a job-level
+     guard skips the release jobs entirely: no bump, no tag, no release.
+   - `[skip-release]` (hyphen) at the end of the commit's **subject line** —
+     the legacy auto-release check. It examines only the first line of the head
+     commit, so a bare mention of this marker in the commit body (docs,
+     explanations) does NOT skip — the directive must be on the subject line.
 
 The release notes come from the `## Unreleased` section of `CHANGELOG.md`:
 write a bullet under `### Added` / `### Changed` / `### Fixed` there in the

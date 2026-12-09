@@ -1,9 +1,14 @@
 name: Auto Release
 
+# Append [skip release] to the last commit message to skip this workflow
+# (job-level `if:` guard — matches anywhere in the head commit message).
+#
 # Bump the CalVer version and cut a release on every push to main — unless the
 # head commit's SUBJECT LINE ends with `[skip-release]` (e.g.
-# `fix: typo [skip-release]`). A bare mention of the marker in the commit body
-# does NOT skip — the directive must be on the subject line.
+# `fix: typo [skip-release]`). A bare mention of that marker in the commit body
+# does NOT skip — the directive must be on the subject line. The two markers
+# are independent: `[skip release]` (space) skips the whole job via `if:`,
+# `[skip-release]` (hyphen) skips via the subject-line check below.
 #
 # Pushes made with GITHUB_TOKEN do not trigger other workflows, so this
 # workflow cannot rely on its own tag push to fire `release.yml`. Instead it
@@ -25,6 +30,7 @@ concurrency:
 
 jobs:
   release:
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip release]')
     runs-on: ubuntu-latest
 
     steps:
@@ -87,7 +93,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add native/Cargo.toml native/Cargo.lock
-          git commit -m "chore(release): bump version to $next [skip-release]"
+          # Carry both skip markers so the bump push can never loop: the
+          # job-level `[skip release]` guard and the legacy subject-line
+          # `[skip-release]` check (which requires the hyphen form LAST).
+          git commit -m "chore(release): bump version to $next [skip release] [skip-release]"
           git push origin main
           git tag "$next"
           git push origin "$next"

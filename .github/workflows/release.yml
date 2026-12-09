@@ -5,6 +5,10 @@ on:
     tags: ["2026.*"]  # CalVer version tags trigger releases (e.g. 2026.8.0)
   workflow_dispatch:
 
+# Append [skip release] to the last commit message to skip this workflow
+# Tag pushes and workflow_dispatch carry no head_commit, so they always run;
+# skipped releases are gated upstream in auto-release.yml (no tag, no dispatch).
+
 # Required to create the GitHub release and upload binaries. Without this,
 # the default GITHUB_TOKEN is read-only and the release step fails with
 # "Resource not accessible by integration" (403).
@@ -17,6 +21,7 @@ env:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip release]')
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -123,7 +128,7 @@ jobs:
     runs-on: ubuntu-latest
     # Runs for a tag push (manual) or a workflow_dispatch on a tag
     # (auto-release.yml dispatches this workflow on the new version tag).
-    if: startsWith(github.ref, 'refs/tags/')
+    if: (github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip release]')) && startsWith(github.ref, 'refs/tags/')
 
     steps:
       - uses: actions/checkout@v4
