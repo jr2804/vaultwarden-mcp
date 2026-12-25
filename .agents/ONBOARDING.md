@@ -6,8 +6,8 @@ project structure or tooling changes significantly.
 ## Project
 
 MCP server for Vaultwarden (Bitwarden-compatible password manager). Pure Rust
-binary exposing read, write, and folder tools over MCP v3.0 (stdio or Streamable
-HTTP) — tool list in [native/AGENTS.md](../native/AGENTS.md). Full docs at
+binary exposing read, write, and folder tools over MCP protocol 2025-11-25 (stdio
+or Streamable HTTP) — tool list in [native/AGENTS.md](../native/AGENTS.md). Full docs at
 [README.md](../README.md) and [docs/](../docs/).
 
 ## Quick start

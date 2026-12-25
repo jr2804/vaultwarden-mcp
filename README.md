@@ -15,8 +15,8 @@ dependencies — and the Linux release builds are fully static (musl), verified 
 
 - **16 MCP tools** — read (`search`, `get_cipher`, `sync`, `list_accounts`), write (`create_cipher`, `edit_cipher`,
   trash/restore/delete, `move_cipher`), and folder management. [Full list](#mcp-tools).
-- **MCP v3.0** — implements the 2026-07-28 protocol spec on the official
-  [Rust SDK](https://github.com/modelcontextprotocol/rust-sdk) (`rmcp` v3).
+- **MCP 2025-11-25** — negotiates the highest protocol version it fully implements on the official
+  [Rust SDK](https://github.com/modelcontextprotocol/rust-sdk) (`rmcp` v3.1), never echoing an unsupported offer.
 - **Multi-account** — serve several vaults at once; every search hit names its source account, and a failed account is
   listed and retried instead of taking the server down.
 - **Verified on connect** — master-key derivation is HMAC-checked against the server, so a wrong password aborts

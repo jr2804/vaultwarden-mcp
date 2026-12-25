@@ -4,8 +4,8 @@
 
 A pure-Rust MCP server for Vaultwarden (Bitwarden-compatible password manager) that
 exposes vault operations as MCP tools. Uses `rmcp` (modelcontextprotocol/rust-sdk)
-for MCP v3.0 (2026-07-28) compliance and `vaultwarden-cli` for cryptographic
-operations.
+for MCP protocol 2025-11-25 (the highest version it fully implements) and
+`vaultwarden-cli` for cryptographic operations.
 
 ## System Diagram
 
@@ -166,7 +166,7 @@ answers every MCP client from memory.
 
 | Crate | Purpose |
 |-------|---------|
-| `rmcp` v3.1 | MCP v3.0 protocol implementation (ServerHandler, stdio/HTTP transport) |
+| `rmcp` v3.1 | MCP protocol implementation, negotiates 2025-11-25 (ServerHandler, stdio/HTTP transport) |
 | `vaultwarden-cli` | Bitwarden REST API **read** client, PBKDF2 key derivation, symmetric key decrypt |
 | `secretspec` 0.18 | `secret://` resolution (providers: env, dotenv, keyring, bw, age, kdbx) |
 | `reqwest` | Raw `GET /api/sync` and write-path HTTP client (POST/PUT/DELETE on `/api/ciphers` and `/api/folders`) |

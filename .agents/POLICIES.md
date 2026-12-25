@@ -22,8 +22,9 @@ Always applicable. Boundaries, priorities, verification, checklist.
   `git push --force`) without explicit confirmation.
 - NEVER delete or move files without explicit instruction.
 - NEVER create temp files in project root. Use `.tmp/` (gitignored).
-- NEVER bump MCP spec version past **2026-07-28 (v3.0)** without recording the
-  decision in [.agents/HISTORY.md](HISTORY.md).
+- NEVER change the advertised MCP protocol version (currently **2025-11-25**, the
+  highest fully implemented via `rmcp` v3.1) without recording the decision in
+  [.agents/HISTORY.md](HISTORY.md).
 
 ## Change constraints
 
@@ -110,7 +111,9 @@ first; split the subtree only as a last resort.
 - When `.agents/HISTORY.md` grows too large, archive older entries to
 
   `.agents/history/`. Reference them from `.agents/HISTORY.md`.
+
 - Completed plans may be archived to `.agents/history/` for long-term reference.
+
 - `.agents/history/` IS version-controlled (durable decision records).
 
 ## Verification
