@@ -79,7 +79,9 @@ Releases are fully automated:
 1. **Push to `main`** → the `auto-release.yml` workflow bumps the CalVer patch
    version in `native/Cargo.toml` + `Cargo.lock`, commits it, creates the
    `YYYY.M.N` tag, and dispatches `release.yml` to build binaries + publish the
-   GitHub release. Nothing to do manually.
+   GitHub release. Nothing to do manually. If a merged change already set
+   that version in `native/Cargo.toml`, there is nothing to bump: the workflow
+   skips the bump commit and tags `main` as it stands.
 2. **Skip a release** → either marker works:
    - `[skip release]` (space) anywhere in the head commit message — a job-level
      guard skips the release jobs entirely: no bump, no tag, no release.
