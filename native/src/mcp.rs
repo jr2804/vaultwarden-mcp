@@ -1,7 +1,9 @@
 //! Vaultwarden MCP server — ServerHandler implementation.
 //!
-//! Implements the MCP v3.0 (2026-07-28) server protocol via `rmcp`,
-//! exposing vault search, read, sync, and account listing as tools.
+//! Implements the MCP server protocol via `rmcp`, exposing vault search,
+//! read, sync, and account listing as tools. The highest negotiated protocol
+//! revision is 2025-11-25 (see [`SUPPORTED_PROTOCOL_VERSIONS`]); the
+//! 2026-07-28 schema is not implemented.
 
 use std::sync::Arc;
 
@@ -14,6 +16,19 @@ use crate::{
     CipherEdit, CipherEntry, CipherInput, NO_FOLDER, VaultwardenSession,
     session_cache::SessionCacheOptions,
 };
+
+/// Protocol revisions whose wire schema this server implements end to end.
+///
+/// 2026-07-28 is deliberately absent: it makes `cacheScope`/`ttlMs` required
+/// on `tools/list` results and adds `discover`, neither of which this handler
+/// implements. Advertising or echoing it makes strict clients (e.g. Hermes)
+/// reject `tools/list`. Keep this list and `get_info`'s fallback in sync.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
+    ProtocolVersion::V_2024_11_05,
+    ProtocolVersion::V_2025_03_26,
+    ProtocolVersion::V_2025_06_18,
+    ProtocolVersion::V_2025_11_25,
+];
 
 /// Account configuration for connecting to a Vaultwarden instance.
 #[derive(Debug, Clone)]
@@ -410,10 +425,23 @@ impl ServerHandler for VaultwardenMcpServer {
             ServerCapabilities::builder().enable_tools().build(),
         )
         .with_server_info(Implementation::new("vaultwarden-mcp", env!("CARGO_PKG_VERSION")))
-        .with_protocol_version(ProtocolVersion::V_2026_07_28)
+        // Highest protocol revision this server actually implements. Do NOT
+        // advertise V_2026_07_28: that schema requires `cacheScope`/`ttlMs`
+        // on every tools/list result (and `discover` support), which this
+        // handler does not emit — clients that negotiate it reject our
+        // responses. See SUPPORTED_PROTOCOL_VERSIONS below.
+        .with_protocol_version(ProtocolVersion::V_2025_11_25)
         .with_instructions(
             "MCP server for Vaultwarden. Read tools: search, get_cipher, sync, list_accounts, list_folders, list_folder_content, get_folder_id. Write tools: create_cipher, edit_cipher, move_cipher, soft_delete_cipher, delete_cipher, restore_cipher, create_folder, edit_folder, delete_folder. Search results carry the source account; use move_cipher to re-organize entries between folders."
         )
+    }
+
+    /// Protocol versions whose wire schema this server implements end to end
+    /// (initialize + tools/list + tools/call). Bounds initialize negotiation:
+    /// a client offering anything newer (2026-07-28) gets our fallback
+    /// version instead of an echo it cannot validate.
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Borrowed(SUPPORTED_PROTOCOL_VERSIONS)
     }
 
     async fn list_tools(
@@ -1007,5 +1035,36 @@ mod tests {
         let warning = texts.get(1).expect("warning block");
         assert!(warning.contains("incomplete"), "{warning}");
         assert!(warning.contains("Personal"), "{warning}");
+    }
+
+    /// Regression: the server must not advertise 2026-07-28 — its schema
+    /// requires `cacheScope`/`ttlMs` on tools/list results, which this
+    /// handler does not emit. The advertised fallback must be the highest
+    /// version in the supported list.
+    #[test]
+    fn get_info_advertises_only_implemented_protocol_version() {
+        let server = server_with_failed_account("Personal");
+        let info = server.get_info();
+        assert_eq!(info.protocol_version, ProtocolVersion::V_2025_11_25);
+        assert_ne!(info.protocol_version, ProtocolVersion::V_2026_07_28);
+        assert_eq!(
+            info.protocol_version,
+            *SUPPORTED_PROTOCOL_VERSIONS
+                .last()
+                .expect("non-empty supported list"),
+            "get_info fallback must be the highest supported version"
+        );
+    }
+
+    /// Regression: initialize negotiation is bounded by this list — a client
+    /// offering 2026-07-28 must fall back, never be echoed an unsupported
+    /// version. Every listed version's wire schema must be implemented.
+    #[test]
+    fn supported_versions_exclude_2026_07_28() {
+        let server = server_with_failed_account("Personal");
+        let supported = server.supported_protocol_versions();
+        assert!(!supported.contains(&ProtocolVersion::V_2026_07_28));
+        assert!(supported.contains(&ProtocolVersion::V_2025_11_25));
+        assert_eq!(supported.as_ref(), SUPPORTED_PROTOCOL_VERSIONS);
     }
 }

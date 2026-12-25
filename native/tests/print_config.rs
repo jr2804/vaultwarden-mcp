@@ -102,14 +102,22 @@ fn default_text_output_is_preserved_and_redacted() {
     );
 
     assert!(output.status.success(), "stderr: {}", stderr(&output));
-    let stdout = stdout(&output);
-    assert!(stdout.contains("vaultwarden-mcp — effective config:"));
-    assert!(stdout.contains("  [human]"));
-    assert!(stdout.contains("    server:        https://vault.human.example.com"));
-    assert!(stdout.contains("    client_secret: ***"));
-    assert!(stdout.contains("    password:      ***"));
-    assert!(!stdout.contains(&client_secret));
-    assert!(!stdout.contains(&password));
+    // The text dump is emitted through tracing, which writes to stderr:
+    // stdout is reserved for machine-readable output (JSON-RPC on stdio,
+    // the JSON print-config formats) and must stay clean.
+    let stderr = stderr(&output);
+    assert!(stderr.contains("vaultwarden-mcp — effective config:"));
+    assert!(stderr.contains("  [human]"));
+    assert!(stderr.contains("    server:        https://vault.human.example.com"));
+    assert!(stderr.contains("    client_secret: ***"));
+    assert!(stderr.contains("    password:      ***"));
+    assert!(!stderr.contains(&client_secret));
+    assert!(!stderr.contains(&password));
+    assert!(
+        stdout(&output).is_empty(),
+        "text dump must not touch stdout: {}",
+        stdout(&output)
+    );
 }
 
 #[test]

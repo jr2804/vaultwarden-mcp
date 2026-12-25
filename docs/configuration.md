@@ -150,7 +150,7 @@ vaultwarden-mcp serve --secretspec-provider dotenv:./secrets.env
 `print-config` resolves everything (including `secret://` refs) and emits the
 effective config with secrets redacted as `***` — a quick way to confirm your
 manifest and provider are wired correctly. The default text output is emitted
-through `tracing` to stdout (see [Log level](#log-level) below); the default
+through `tracing` to stderr (see [Log level](#log-level) below); the default
 `info` level means the dump appears out of the box.
 
 ```bash
@@ -342,9 +342,11 @@ It reads secrets from `~/.config/vaultwarden-mcp/daemon.env` (keep it
 
 All startup and runtime diagnostics — including the default text
 `print-config` output and the HTTP `Listening on …` banner — go through the
-[`tracing`](https://docs.rs/tracing) crate and respect the `RUST_LOG`
+[`tracing`](https://docs.rs/tracing) crate to **stderr** and respect the `RUST_LOG`
 environment variable. When `RUST_LOG` is **unset**, the default is `info`, so
-informational messages appear out of the box.
+informational messages appear out of the box. Logs never touch stdout: under
+`serve --transport stdio`, stdout is reserved for the JSON-RPC wire, and ANSI
+colour is disabled automatically when stderr is not a terminal.
 
 | `RUST_LOG` | Effect |
 |------------|--------|

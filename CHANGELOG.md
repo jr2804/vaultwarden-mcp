@@ -13,6 +13,15 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- stdio transport: tracing logs now go to **stderr** instead of stdout, so they
+  no longer corrupt the JSON-RPC stream (Hermes failed with "Failed to parse
+  JSONRPC message from server"). ANSI colour is disabled when stderr is not a
+  terminal. The default text `print-config` dump moves to stderr with the logs;
+  the JSON formats still write to stdout.
+- MCP `initialize` no longer echoes an unsupported `protocolVersion`. The server
+  advertises **2025-11-25** (the highest version it fully implements) and
+  negotiates a 2026-07-28 offer down to it, instead of echoing 2026-07-28 whose
+  schema (`cacheScope`/`ttlMs` in `tools/list`) it does not implement.
 - Writes (`create_cipher`, `edit_cipher`, `move_cipher`, folder create/rename,
   soft-delete/restore) now speak the server's wire dialect. Vaultwarden <= 1.30
   expects PascalCase request bodies (`Type`, `Name`, `Key`, `FolderId`) and

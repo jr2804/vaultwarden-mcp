@@ -7,7 +7,7 @@ Rust MCP server — the production codebase. Exposes **read tools**
 (`create_cipher`, `edit_cipher`, `move_cipher`, `soft_delete_cipher`,
 `delete_cipher`, `restore_cipher`), and **folder tools** (`list_folders`,
 `list_folder_content`, `get_folder_id`, `create_folder`, `edit_folder`,
-`delete_folder`) over MCP v3.0 (2026-07-28) via `rmcp`, with
+`delete_folder`) over MCP (protocol 2025-11-25) via `rmcp` v3.1, with
 `vaultwarden-cli` for read/crypto-key derivation and a local encrypt path
 for writes.
 
@@ -41,8 +41,10 @@ for writes.
 
 ## Local Contracts
 
-- MCP spec pinned to **2026-07-28 (v3.0)** via `rmcp` v3.1 — no bump without a
-  recorded decision in `.agents/HISTORY.md`.
+- Advertised MCP protocol version is **2025-11-25** (the highest fully
+  implemented) via `rmcp` v3.1; 2026-07-28 is not implemented and is negotiated
+  down, never echoed. No change to the advertised version without a recorded
+  decision in `.agents/HISTORY.md`.
 - No plaintext secrets in code — credentials from `VAULTWARDEN_*` env vars;
   HMAC-verified on connect, wrong password aborts. The optional session cache
   persists only short-lived tokens, derived vault keys, and a password verifier;

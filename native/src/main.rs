@@ -17,6 +17,7 @@
 //! VAULTWARDEN_ALLOW_HTTP. Multi-account env-var mode: VAULTWARDEN_ACCOUNTS=jan,work
 //! plus per-account VAULTWARDEN_ACCOUNT_<NAME>_* vars.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -118,10 +119,17 @@ enum Commands {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // Logs go to stderr, never stdout: under `serve --transport stdio` stdout
+    // is the JSON-RPC wire, and a single stray log line corrupts the stream
+    // (clients fail with "Failed to parse JSONRPC message from server").
+    // ANSI colour is enabled only when stderr is a terminal, so piped logs
+    // stay plain text.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .init();
 
     match &cli.command {
